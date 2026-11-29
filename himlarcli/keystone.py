@@ -592,17 +592,29 @@ class Keystone(Client):
 
     def list_roles(self, project_name, domain=None):
         """ List all roles for a project based on project name.
-            version: 2 """
+
+            include_names makes keystone fill in the group and role
+            names, so this is one request however many members a project
+            has. Fetching each of them by id instead cost two requests
+            per assignment. See __get_role_assignments(), which asks
+            keystone the same way.
+
+            An assignment on a user rather than on a group is skipped:
+            project membership is granted to one group per user.
+            version: 3 """
         project = self.get_project_by_name(project_name=project_name)
-        roles = self.client.role_assignments.list(project=project)
+        assignments = self.client.role_assignments.list(project=project,
+                                                        include_names=True)
         role_list = list()
-        for role in roles:
-            group = self.get_by_id('group', role.group['id']) if hasattr(role, 'group') else None
-            role = self.client.roles.get(role.role['id']) if hasattr(role, 'role') else None
-            if hasattr(group, 'name'):
-                role_list.append(dict({'group': group.name, 'role': role.name}))
-            else:
-                self.logger.debug('=> could not find group %s' % (role.group['id']))
+        for assignment in assignments:
+            group = getattr(assignment, 'group', None) or {}
+            role = getattr(assignment, 'role', None) or {}
+            if 'name' not in group or 'name' not in role:
+                self.logger.debug('=> skip role assignment, group %s role %s'
+                                  % (group.get('id', 'none'),
+                                     role.get('id', 'none')))
+                continue
+            role_list.append({'group': group['name'], 'role': role['name']})
         return role_list
 
     def update_project(self, project_id, project_name=None, description=None, **kwargs):
