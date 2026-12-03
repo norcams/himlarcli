@@ -625,6 +625,7 @@ def action_access():
         'd1_flavor'             : [ 'bgo', 'osl' ],
         'win_flavor'            : [ 'bgo' ],
         'dedicated_flavor'      : [ 'osl' ],
+        'uio_flavor'            : [ 'bgo', 'osl' ],
         'uib_image'             : [ 'bgo' ],
         'ssd'                   : [ 'bgo', 'osl' ],
         'net_uib'               : [ 'bgo' ],
@@ -651,6 +652,7 @@ def action_access():
         'd1_flavor'             : 'Access to disk bound flavor set (d1)',
         'win_flavor'            : 'Access to Windows flavor set (win). Only BGO',
         'dedicated_flavor'      : 'Access to Dedicated flavor set (dedicated.m1a). Only OSL',
+        'uio_flavor'            : 'Access to UiO flavor sets (uio.m1, uio.c1, uio.r1)',
         'uib_image'             : 'Access to UiB Managed images ({rockylinux8,almalinux10}_uib_puppet)',
         'ssd'                   : 'Access to SSD volumes. Add quota separately',
         'net_uib'               : 'Access to UiB network',
@@ -877,6 +879,10 @@ def action_access():
         access_flavors.append('d1')
     elif resource == 'win_flavor':
         access_flavors.append('win')
+    elif resource == 'uio_flavor':
+        access_flavors.append('uio.m1')
+        access_flavors.append('uio.c1')
+        access_flavors.append('uio.r1')
     elif resource == 'dedicated_flavor':
         access_flavors.append('dedicated.m1a')
     elif resource == 'uib_image':
