@@ -24,6 +24,9 @@ bgo:
   - host: 'bgo-compute-h200-111'
     check: 'redfish-check'
     reason: 'waiting for support'
+  - host: 'osl-storage-25'
+    check: 'redfish-check'
+    reason: 'The disk Disk10 predictive failure'
 
 osl: {}
 
