@@ -539,9 +539,9 @@ def build_plan(hosts, to_patch, scope_label,
                   + ', '.join(f'{i["name"]} ({i["ram_mb"]/1024:.0f} GB)'
                               for i in unplaced))
             failed.append(h['short'])
-        print(f'# {h["short"]} is now EMPTY and DISABLED: ready for '
+        print(f'# >>> {h["short"]} is now EMPTY and DISABLED: ready for '
               f'maintenance ({fix_label})')
-        print(f'# once maintenance is done and nova-compute is back up:')
+        print(f'# >>> once maintenance is done and nova-compute is back up:')
         print(f'./hypervisor.py enable {h["short"]}')
         print(f'./maintenance.py mark {h["short"]}   '
               f'# next plan run will resume past this host')
