@@ -3,9 +3,11 @@
 Maintenance campaign planner for compute hypervisors.
 
 This tool plans instance migrations so hypervisors can be drained for
-host-side maintenance: it picks a safe drain order (smallest used first)
-and assigns every instance a landing host via First-Fit-Decreasing multi-
-way bin packing, respecting free RAM, free vCPU (allocation ratios =
+host-side maintenance: it picks a safe drain order (least-used HOST
+first, so the heaviest drain happens when empty landing space is
+largest) and assigns every instance a landing host via First-Fit-
+Decreasing multi-way bin packing — each step's VMs migrate largest-
+first — respecting free RAM, free vCPU (allocation ratios =
 overcommit included) and free local DISK_GB where placement tracks it.
 
 It only plans: it prints the ready-to-run per-host sequence
