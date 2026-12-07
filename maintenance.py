@@ -339,9 +339,15 @@ def collect_hosts(aggregate):
         flavor_specs[fl.name] = spec
 
     def flavor_of(instance):
-        f = flavor_specs.get(str(instance.flavor['id']))
-        if not f:
-            f = flavor_specs.get(instance.flavor.get('original_name', ''))
+        fl = instance.flavor if isinstance(instance.flavor, dict) else {}
+        f = flavor_specs.get(str(fl.get('id', ''))) or \
+            flavor_specs.get(fl.get('original_name', ''))
+        if not f and 'ram' in fl:
+            # Some nova-client versions return the flavor expanded inline
+            # (ram/vcpus/disk, no id) — migrate.py relies on that shape.
+            f = {'ram_mb': fl.get('ram') or 0,
+                 'vcpus': fl.get('vcpus') or 0,
+                 'disk_gb': fl.get('disk') or 0}
         if not f:
             himutils.warning(f'Unknown flavor {instance.flavor} for '
                              f'{instance.name}, counting as 0 MB')
@@ -363,11 +369,12 @@ def collect_hosts(aggregate):
             items, immovable = [], []
             for inst in instances:
                 f = flavor_of(inst)
+                fl = inst.flavor if isinstance(inst.flavor, dict) else {}
                 item = {'id': inst.id, 'name': inst.name,
                         'ram_mb': f['ram_mb'],
                         'vcpus': f['vcpus'], 'disk_gb': f['disk_gb'],
-                        'flavor': inst.flavor.get('original_name')
-                                  or f"id {inst.flavor['id']}"}
+                        'flavor': fl.get('original_name')
+                                  or f"id {fl.get('id', '?')}"}
                 state = getattr(inst, 'OS-EXT-STS:vm_state')
                 if state in ('active', 'paused', 'stopped'):
                     items.append(item)
