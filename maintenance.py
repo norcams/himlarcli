@@ -453,6 +453,12 @@ def build_plan(hosts, to_patch, scope_label,
               f'{cd:.0f} GB (headroom {cd - ud:.0f} GB)')
     for h in down:
         print(f'NOTE: {h["short"]} is DOWN: capacity not counted')
+    for h in spares:
+        if h['used_mb'] > 0:
+            print(f'WARNING: {h["short"]} is DISABLED but still holds '
+                  f'{h["used_mb"]/1024:.0f} GB — disabled hosts are landing '
+                  f'space only and are never drained. Enable it to include '
+                  f'it in the plan, or drain it manually.')
     for h in hosts.values():
         if h['immovable']:
             print(f'NOTE: {h["short"]} has un-migratable instances: '

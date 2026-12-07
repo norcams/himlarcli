@@ -1,7 +1,7 @@
 ---
 desc:   'Plan hypervisor maintenance drains'
 actions:
-  plan:         'Plan instance migrations to drain hypervisors for maintenance: prints ./migrate.py commands, in bin-packing order; skips hosts already marked'
+  plan:         'Plan instance migrations to drain hypervisors for maintenance: prints ./migrate.py commands, in bin-packing order; skips hosts already marked or disabled'
   mark:         'Mark host(s) as maintained (resumes future plans past them)'
   clear:        'Clear the maintenance state: unmark all hosts, start fresh'
   unmark:       'Remove maintained mark from host(s)'
