@@ -151,11 +151,28 @@ def action_instance():
 
     # Get confirmation
     q = f'Try to migrate instance {options.instance} to {target}'
-    if not himutils.confirm_action(q):
+    if not options.assume_yes and not himutils.confirm_action(q):
         return
 
     # Migrate instance
     migrate_instance(instance, target)
+
+
+def action_instances():
+    """Migrate a list of instances to a specific target host (batch)."""
+    target = nc.get_fqdn(options.target)
+    target_details = nc.get_host(target)
+    if not target_details or target_details.status != 'enabled':
+        himutils.fatal(f'Could not find enabled target host {options.target}')
+
+    # Get confirmation once for the whole batch
+    q = (f'Try to migrate {len(options.instances)} instances to {target}: '
+         + ' '.join(options.instances))
+    if not options.assume_yes and not himutils.confirm_action(q):
+        return
+
+    for instance_id in options.instances:
+        migrate_instance(nc.get_by_id('server', instance_id), target)
 
 
 def action_migrate():
@@ -205,7 +222,7 @@ def action_drain():
         q = f'Try to migrate {options.limit} instance(s) from {source} any target'
     else:
         q = f'Migrate ALL instances away from {source}'
-    if not himutils.confirm_action(q):
+    if not options.assume_yes and not himutils.confirm_action(q):
         return
     # Disable source host unless no-disable param is used
     if not options.dry_run and not options.no_disable:
