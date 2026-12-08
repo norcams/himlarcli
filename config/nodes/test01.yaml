@@ -97,6 +97,27 @@ nodes:
     hostgroup: el9/uefi
     mac: 00:0a:f7:97:80:c4
     environment: zed
+  compute-06:
+    hostgroup: el9/legacy
+    mac: ec:f4:bb:ce:21:84
+    environment: zed
+    host_parameters_attributes:
+      - name:           'installdevice'
+        value:          'sda'
+  compute-07:
+    hostgroup: el9/legacy
+    mac: ec:f4:bb:cd:a0:94
+    environment: zed
+    host_parameters_attributes:
+      - name:           'installdevice'
+        value:          'sda'
+  compute-08:
+    hostgroup: el9/legacy
+    mac: ec:f4:bb:cd:a0:2c
+    environment: zed
+    host_parameters_attributes:
+      - name:           'installdevice'
+        value:          'sda'
   console-01:
     compute_profile: medium
     compute_resource: controller-03
