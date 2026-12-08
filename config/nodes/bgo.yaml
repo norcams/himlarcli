@@ -1080,6 +1080,27 @@ nodes:
   storage-v2d-43:
     mac: 34:48:ed:f9:58:b2
     hostgroup: 16
+  storage-v3d-69:
+    mac: 
+    environment: zed
+    hostgroup: "el8/uefi"
+    host_parameters_attributes:
+      - name:           'installdevice'
+        value:          'nvme0n1'
+  storage-v3d-70:
+    mac: 
+    environment: yoga
+    hostgroup: "el8/uefi"
+    host_parameters_attributes:
+      - name:           'installdevice'
+        value:          'nvme0n1'
+  storage-v3d-71:
+    mac: 
+    environment: yoga
+    hostgroup: "el8/uefi"
+    host_parameters_attributes:
+      - name:           'installdevice'
+        value:          'nvme0n1'
   storage-dcache2-44:
     mac: e4:3d:1a:24:6a:b7
     hostgroup: 21
