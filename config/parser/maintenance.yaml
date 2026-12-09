@@ -1,0 +1,32 @@
+---
+desc:   'Plan hypervisor maintenance drains'
+actions:
+  plan:         'Plan instance migrations to drain hypervisors: least-used HOST first, VMs largest-first (First-Fit-Decreasing bin packing); prints ./migrate.py commands; skips hosts already marked or disabled'
+  mark:         'Mark host(s) as maintained (resumes future plans past them)'
+  clear:        'Clear the maintenance state: unmark all hosts, start fresh'
+  unmark:       'Remove maintained mark from host(s)'
+opt_args:
+  'source':
+    'sub':      ['plan', 'mark', 'unmark']
+    'metavar':  'host'
+    'nargs':    '*'
+    'help':     'Host(s); for plan: optional narrowing within the -a aggregate'
+  '-a':
+    'sub':      ['plan']
+    'metavar':  'aggregate'
+    'dest':     'aggregate'
+    'help':     'Aggregate defining the maintenance scope (required for plan)'
+  '--batch':
+    'sub':      ['plan']
+    'dest':     'batch'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
+    'help':     'One ./migrate.py instance command per target host with all instance IDs space separated, instead of one line per instance'
+  '--offline':
+    'sub':      ['plan']
+    'dest':     'offline'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
+    'help':     'Plan from pasted hypervisor.py list/instances output; flavor specs come from the repo config/flavors dir; needs no API access or config.ini'
