@@ -1,5 +1,5 @@
 ---
-type: 'uio-new'
+type: 'uio-usitified'
 images:
   'uio_usitified_rhel8':
     'name':             'UiO Usitified RHEL 8'
