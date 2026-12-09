@@ -32,6 +32,14 @@ vhost=himlarcli
 [state]
 db=db/state.db
 
+# Credentials for UiO image manifests and artifacts
+[uio_s3_images]
+username=USERNAME
+endpoint_url=ENDPOINT_URL
+region=REGION
+aws_access_key_id=AWS_ACCESS_KEY_ID
+aws_secret_access_key=AWS_SECRET_ACCESS_KEY
+
 [mail]
 smtp=smtp.uib.no
 from_addr=no-reply@uib.no

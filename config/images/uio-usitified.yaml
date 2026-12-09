@@ -4,9 +4,11 @@ images:
   'uio_usitified_rhel8':
     'name':             'UiO Usitified RHEL 8'
     'depricated':       'Outdated (UiO Usitified RHEL 8)'
-    'url':              'http://uio-s3/'
-    'latest':           'rhel8-usitified.qcow2'
-    'builder_checksum': 'sha256'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/rhel8-usitified/stable.json'
     'min_ram':          1024
     'min_disk':         50
     'visibility':       'shared'
@@ -24,9 +26,11 @@ images:
   'uio_usitified_rhel9':
     'name':             'UiO Usitified RHEL 9'
     'depricated':       'Outdated (UiO Usitified RHEL 9)'
-    'url':              'http://uio-s3/'
-    'latest':           'rhel9-usitified.qcow2'
-    'builder_checksum': 'sha256'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/rhel9-usitified/stable.json'
     'min_ram':          1024
     'min_disk':         50
     'visibility':       'shared'
@@ -44,9 +48,11 @@ images:
   'uio_usitified_rhel10':
     'name':             'UiO Usitified RHEL 10'
     'depricated':       'Outdated (UiO Usitified RHEL 10)'
-    'url':              'http://uio-s3/'
-    'latest':           'rhel10-usitified.qcow2'
-    'builder_checksum': 'sha256'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/rhel10-usitified/stable.json'
     'min_ram':          1024
     'min_disk':         50
     'visibility':       'shared'
