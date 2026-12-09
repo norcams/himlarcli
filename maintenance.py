@@ -340,6 +340,10 @@ def collect_hosts(aggregate):
         flavor_specs[str(fl.id)] = spec
         flavor_specs[fl.name] = spec
 
+    # Project id -> name for the per-instance comments (one call; the
+    # offline path has no project column and simply omits it).
+    project_names = {p.id: p.name for p in kc.get_all_projects()}
+
     def flavor_of(instance):
         fl = instance.flavor if isinstance(instance.flavor, dict) else {}
         f = flavor_specs.get(str(fl.get('id', ''))) or \
@@ -376,7 +380,9 @@ def collect_hosts(aggregate):
                         'ram_mb': f['ram_mb'],
                         'vcpus': f['vcpus'], 'disk_gb': f['disk_gb'],
                         'flavor': fl.get('original_name')
-                                  or f"id {fl.get('id', '?')}"}
+                                  or f"id {fl.get('id', '?')}",
+                        'project': project_names.get(
+                            getattr(inst, 'tenant_id', None), '?')}
                 state = getattr(inst, 'OS-EXT-STS:vm_state')
                 if state in ('active', 'paused', 'stopped'):
                     items.append(item)
@@ -530,7 +536,7 @@ def build_plan(hosts, to_patch, scope_label,
             if batch:
                 ids = [i['id'] for i in moved if i.get('id')]
                 if ids:
-                    print(f'./migrate.py instances ' + ' '.join(ids) +
+                    print(f'./migrate.py instance ' + ' '.join(ids) +
                           f' {t} --assume-yes   # {len(ids)} VM(s)')
             for i in moved:
                 if not i.get('id'):
@@ -538,8 +544,9 @@ def build_plan(hosts, to_patch, scope_label,
                           f'./migrate.py drain {h["short"]} --assume-yes  '
                           f'# {i["ram_mb"]/1024:.0f} GB')
                 elif not batch:
+                    proj = f'  ({i["project"]})' if i.get('project') else ''
                     print(f'./migrate.py instance {i["id"]} {t} --assume-yes   '
-                          f'# {i["name"]}  {i.get("flavor", "?")}  '
+                          f'# {i["name"]}{proj}  {i.get("flavor", "?")}  '
                           f'{i["vcpus"]} vCPU  {i["ram_mb"]/1024:.0f} GB')
 
         if unplaced:

@@ -22,7 +22,7 @@ opt_args:
     'action':   'store_const'
     'const':    true
     'default':  false
-    'help':     'One ./migrate.py instances command per target host with all instance IDs space separated, instead of one line per instance'
+    'help':     'One ./migrate.py instance command per target host with all instance IDs space separated, instead of one line per instance'
   '--offline':
     'sub':      ['plan']
     'dest':     'offline'
