@@ -5,9 +5,10 @@ Maintenance campaign planner for compute hypervisors.
 This tool plans instance migrations so hypervisors can be drained for
 host-side maintenance: it picks a safe drain order (least-used HOST
 first, so the heaviest drain happens when empty landing space is
-largest) and assigns every instance a landing host via First-Fit-
-Decreasing multi-way bin packing — each step's VMs migrate largest-
-first — respecting free RAM, free vCPU (allocation ratios =
+largest) and assigns every instance a landing host via worst-fit
+multi-way bin packing — each step's VMs migrate largest-first and
+each lands on the candidate target with the most remaining free RAM —
+respecting free RAM, free vCPU (allocation ratios =
 overcommit included) and free local DISK_GB where placement tracks it.
 
 It only plans: it prints the ready-to-run per-host sequence
@@ -419,7 +420,7 @@ def build_plan(hosts, to_patch, scope_label,
     order independent (draining i needs c_i + U <= C regardless of prior
     steps; drained hosts return empty and only add space), so the order
     only manages fragmentation risk for indivisible VMs.
-    Assignment: First-Fit-Decreasing bin packing (11/9 OPT bound): each
+    Assignment: decreasing-items worst-fit bin packing: each
     step's instances sorted largest-RAM-first, each placed on the target
     with the most remaining free RAM (keeps room for later big VMs).
     Every placement must fit free RAM and free vCPU, plus free DISK_GB
@@ -495,7 +496,7 @@ def build_plan(hosts, to_patch, scope_label,
                       f'+ cluster disk use ({ud:.0f} GB) exceeds total disk capacity '
                       f'({cd:.0f} GB) — cannot drain its local-disk VMs alone')
 
-    # Drain smallest-used first; FFD: biggest VM first onto the target
+    # Drain smallest-used first; worst-fit: biggest VM first onto the target
     # with the most free RAM
     order = sorted(drain, key=lambda h: h['used_mb'])
     if maintained:
