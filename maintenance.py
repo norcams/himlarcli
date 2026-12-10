@@ -7,9 +7,16 @@ host-side maintenance: it picks a safe drain order (least-used HOST
 first, so the heaviest drain happens when empty landing space is
 largest) and assigns every instance a landing host via worst-fit
 multi-way bin packing — each step's VMs migrate largest-first and
-each lands on the candidate target with the most remaining free RAM —
-respecting free RAM, free vCPU (allocation ratios =
-overcommit included) and free local DISK_GB where placement tracks it.
+each lands on the most-free-RAM candidate among hosts this plan
+will NOT drain later (settled hosts first, so VMs migrate once) —
+respecting free RAM, free vCPU, free local DISK_GB where placement
+tracks it (ceilings: (max_unit - reserved) x allocation_ratio, i.e.
+overcommit AND the per-host reserved inventory included — nova
+reports reserved_host_memory_mb [4096 on every osl
+compute; bgo rtx6k 8192, dev stacks 512] and
+reserved_host_cpus as placement 'reserved'), AND a free instance
+slot: the scheduler's NumInstancesFilter admits a destination only
+while num_instances < max_instances_per_host (hiera common: 150).
 
 It only plans: it prints the ready-to-run per-host sequence
 (./hypervisor.py disable, ./migrate.py instance <id> <target> --assume-yes
@@ -32,6 +39,8 @@ commands — copy-paste them into another terminal.
 import json
 import os
 import re
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -94,13 +103,26 @@ def parse_hypervisor_table(text):
         m_used, m_max, m_ratio = (float(x) for x in fits[1])
         name, state, status = toks[0], toks[-2].upper(), toks[-1].upper()
         aggregate = toks[1]
+        # 'VMs' column == hypervisor running_vms == host_state.num_instances,
+        # i.e. exactly what the scheduler's NumInstancesFilter checks.
+        n_inst = int(toks[2]) if toks[2].isdigit() else None
+        # NOTE: the hypervisor.py table shows max WITHOUT placement
+        # 'reserved' (see get_resource_usage); offline plans are up to
+        # reserved*ratio optimistic per host. Flag it once per paste.
         hosts[name] = {
             'short': name, 'fqdn': name, 'state': state, 'status': status,
             'cap_mb': m_max * m_ratio * 1024, 'used_mb': m_used * 1024,
             'cap_vcpu': v_max * v_ratio, 'used_vcpu': v_used,
-            'cap_disk': None, 'used_disk': 0,
+            'cap_disk': None, 'used_disk': 0, 'n_inst': n_inst,
             'items': [], 'immovable': [], 'aggregate': aggregate,
         }
+    if hosts:
+        himutils.warning(
+            'Offline table cannot show placement "reserved" inventory '
+            '(nova reserves reserved_host_memory_mb [4096 on every osl '
+            'compute] per '
+            'host); free RAM below is up to reserved x ratio too '
+            'optimistic — targets near full may refuse the migration.')
     return hosts
 
 
@@ -231,6 +253,12 @@ def resolve_scope_offline(hosts):
 # Maintenance state: which hosts are already serviced this campaign.
 # Local file so re-runs from any session on this proxy resume correctly.
 # ---------------------------------------------------------------------
+# Scheduler hard limit on VMs per host (hieradata common/modules/nova.yaml:
+# nova::scheduler::filter::max_instances_per_host). NumInstancesFilter
+# admits a destination only while num_instances < this value. Override
+# per cloud in config.ini: [openstack] max_instances_per_host = ...
+MAX_INSTANCES_PER_HOST = 150
+
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           'state', 'maintenance.json')
 
@@ -308,25 +336,34 @@ def get_resource_usage(placement, hypervisor_uuid):
     inv_cpu = inventories.get(cpu_class, {})
     inv_mem = inventories.get('MEMORY_MB', {})
     inv_disk = inventories.get('DISK_GB', {})
+    # Placement enforces: allocations + new <= (total - reserved) *
+    # allocation_ratio. nova-compute reports reserved_host_cpus as
+    # VCPU 'reserved' and reserved_host_memory_mb as MEMORY_MB
+    # 'reserved' (himlar hiera: 4096 MB on every osl compute;
+    # bgo rtx6k 8192, dev stacks 512; reserved_host_cpus unset = 0),
+    # so 'reserved'
+    # must be subtracted from the ceiling or plans come out ~
+    # reserved*ratio too optimistic per host and placement rejects
+    # the migration (PlacementAllocationExceeded) at execution time.
     return {
         'vcpu_used': usages.get(cpu_class, 0),
         'vcpu_max': inv_cpu.get('max_unit', 0),
         'vcpu_ratio': inv_cpu.get('allocation_ratio', 1),
+        'vcpu_reserved': inv_cpu.get('reserved', 0),
         'mem_used': usages.get('MEMORY_MB', 0),
         'mem_max': inv_mem.get('max_unit', 0),
         'mem_ratio': inv_mem.get('allocation_ratio', 1),
+        'mem_reserved': inv_mem.get('reserved', 0),
         'disk_used': usages.get('DISK_GB', 0),
         'disk_max': inv_disk.get('max_unit', 0),
         'disk_ratio': inv_disk.get('allocation_ratio', 1),
+        'disk_reserved': inv_disk.get('reserved', 0),
     }
 
 
-def collect_hosts(aggregate):
-    """
-    Gather hosts of an aggregate with placement usage and per-instance
-    flavor specs (concurrently, same pattern as hypervisor.py list -v).
-    Returns {short_name: host-dict}.
-    """
+def gather_context():
+    """One-time live-path context: Placement client, flavor spec map,
+    project names. Built once per plan run, not per aggregate."""
     region = kc.get_config('openstack', 'region')
     from himlarcli.placement import Placement
     placement = Placement(kc, region)
@@ -344,6 +381,21 @@ def collect_hosts(aggregate):
     # Project id -> name for the per-instance comments (one call; the
     # offline path has no project column and simply omits it).
     project_names = {p.id: p.name for p in kc.get_all_projects()}
+    return placement, flavor_specs, project_names
+
+
+def collect_hosts(aggregate, to_patch, ctx, max_inst=MAX_INSTANCES_PER_HOST):
+    """
+    Gather hosts of an aggregate with placement usage (concurrently,
+    same pattern as hypervisor.py list -v). The per-host instance lists
+    are only fetched for the hosts being drained (to_patch): the
+    capacity ledger comes from placement alone, so a campaign resume
+    (one or two hosts left to drain) re-plans with 2 placement calls
+    per host instead of a full instance list for every host. Side
+    effect: the un-migratable-instance notes only cover drain targets.
+    Returns {short_name: host-dict}.
+    """
+    placement, flavor_specs, project_names = ctx
 
     def flavor_of(instance):
         fl = instance.flavor if isinstance(instance.flavor, dict) else {}
@@ -361,16 +413,68 @@ def collect_hosts(aggregate):
             f = {'ram_mb': 0, 'vcpus': 0, 'disk_gb': 0}
         return f
 
+    timed = {'placement': 0.0, 'nova': 0.0, 'nova_calls': 0}
+    timed_lock = threading.Lock()
+
     def gather(host):
+        t0 = time.perf_counter()
         usage = get_resource_usage(placement, host.id)
-        instances = nc.get_all_instances(search_opts={
-            'all_tenants': 1, 'host': host.hypervisor_hostname})
+        t1 = time.perf_counter()
+        instances = []
+        if re.sub(r'\.mgmt\..+?\.uhdc\.no$', '',
+                  host.hypervisor_hostname) in to_patch:
+            instances = nc.get_all_instances(search_opts={
+                'all_tenants': 1, 'host': host.hypervisor_hostname})
+            t2 = time.perf_counter()
+            with timed_lock:
+                timed['placement'] += t1 - t0
+                timed['nova'] += t2 - t1
+                timed['nova_calls'] += 1
+        else:
+            # capacity comes from placement alone
+            with timed_lock:
+                timed['placement'] += t1 - t0
         return host, usage, instances
 
+    # Instance COUNTS for every host come from one hypervisor-detail
+    # call: running_vms is the exact number the scheduler's
+    # NumInstancesFilter compares against max_instances_per_host
+    # (num_instances < max). It can be slow on a large cell (reads
+    # every compute node), so it runs INSIDE the gather pool, overlapped
+    # with the per-host placement calls, instead of serializing first.
+    def hv_detail():
+        t0 = time.perf_counter()
+        hvs = nc.get_hosts(detailed=True)
+        return hvs, time.perf_counter() - t0
+    # max_inst falsy (config.ini max_instances_per_host = 0): instance
+    # counts (and this endpoint, the likeliest slow call) are skipped.
+
     hosts = {}
+    t0 = time.perf_counter()
     host_objs = nc.get_aggregate_hosts(aggregate=aggregate, detailed=False)
+    t_agg = time.perf_counter() - t0
     with ThreadPoolExecutor(max_workers=10) as executor:
-        for host, usage, instances in executor.map(gather, host_objs):
+        hv_future = executor.submit(hv_detail) if max_inst else None
+        t0 = time.perf_counter()
+        results = list(executor.map(gather, host_objs))
+        t_gather = time.perf_counter() - t0
+        hvs, t_hv = hv_future.result() if hv_future else ([], 0.0)
+
+    n_inst_by_host = {}
+    for hv in hvs:
+        hn = getattr(hv, 'hypervisor_hostname', None) or \
+             getattr(getattr(hv, 'service', None), 'host', None)
+        if hn:
+            n_inst_by_host[hn] = getattr(hv, 'running_vms', None)
+
+    himutils.info(
+        f'Live gather: aggregate-hosts {t_agg:.1f}s, hypervisor-detail '
+        f'{t_hv:.1f}s (overlapped), per-host calls {t_gather:.1f}s wall '
+        f'(placement {2 * len(host_objs)} calls {timed["placement"]:.1f}s, '
+        f'nova-list {timed["nova_calls"]} calls {timed["nova"]:.1f}s; '
+        f'sums, running 10-wide)')
+
+    for host, usage, instances in results:
             fqdn = host.hypervisor_hostname
             short = re.sub(r'\.mgmt\..+?\.uhdc\.no$', '', fqdn)
             items, immovable = [], []
@@ -393,11 +497,15 @@ def collect_hosts(aggregate):
             hosts[short] = {
                 'short': short, 'fqdn': fqdn,
                 'state': host.state.upper(), 'status': host.status.upper(),
-                'cap_mb': usage['mem_max'] * usage['mem_ratio'],
+                'n_inst': n_inst_by_host.get(fqdn, n_inst_by_host.get(short)),
+                'cap_mb': ((usage['mem_max'] - usage['mem_reserved'])
+                           * usage['mem_ratio']),
                 'used_mb': usage['mem_used'],
-                'cap_vcpu': usage['vcpu_max'] * usage['vcpu_ratio'],
+                'cap_vcpu': ((usage['vcpu_max'] - usage['vcpu_reserved'])
+                             * usage['vcpu_ratio']),
                 'used_vcpu': usage['vcpu_used'],
-                'cap_disk': (usage['disk_max'] * usage['disk_ratio']
+                'cap_disk': (((usage['disk_max'] - usage['disk_reserved'])
+                              * usage['disk_ratio'])
                              if usage['disk_max'] else None),
                 'used_disk': usage['disk_used'],
                 'items': items, 'immovable': immovable,
@@ -407,7 +515,7 @@ def collect_hosts(aggregate):
 
 def build_plan(hosts, to_patch, scope_label,
                fix_label='manual SSH or ansible', maintained=None,
-               batch=False):
+               batch=False, max_inst=MAX_INSTANCES_PER_HOST):
     # Returns steps: [{'short': host, 'assign': {target: [item]}, 'unplaced': [item]}]
     # maintained: hosts already serviced this campaign (skipped, landing space)
     """
@@ -420,13 +528,22 @@ def build_plan(hosts, to_patch, scope_label,
     order independent (draining i needs c_i + U <= C regardless of prior
     steps; drained hosts return empty and only add space), so the order
     only manages fragmentation risk for indivisible VMs.
-    Assignment: decreasing-items worst-fit bin packing: each
-    step's instances sorted largest-RAM-first, each placed on the target
-    with the most remaining free RAM (keeps room for later big VMs).
+    Assignment: decreasing-items worst-fit bin packing with a
+    settle-once preference: targets are split into settled hosts (not
+    drained by any later step — untouched or already emptied) and
+    future drain hosts; settled hosts are preferred, and worst-fit
+    (most remaining free RAM) applies within each tier. This keeps VMs
+    from landing on a host that a later step drains and having to
+    migrate again, and it naturally uses empty maintained hosts.
     Every placement must fit free RAM and free vCPU, plus free DISK_GB
     where the host has a placement DISK_GB inventory (local-disk
-    aggregates); ceilings = placement max_unit x allocation_ratio, i.e.
-    overcommit included. Hosts without DISK_GB inventory (central disk)
+    aggregates); ceilings = placement (max_unit - reserved) x
+    allocation_ratio, i.e. overcommit and reserved inventory included.
+    A host must ALSO have a free instance slot: the scheduler's
+    NumInstancesFilter admits a destination only while
+    num_instances < max_instances_per_host (hiera common: 150), so a
+    host sitting at exactly the cap cannot receive anything however
+    empty it looks in RAM/vCPU. Hosts without DISK_GB inventory (central disk)
     have no disk constraint.
     """
     up = [h for h in hosts.values() if h['state'] == 'UP']
@@ -443,6 +560,11 @@ def build_plan(hosts, to_patch, scope_label,
     # (placement DISK_GB inventory); None = not tracked, constraint off.
     free_disk = {s: h['cap_disk'] - h['used_disk'] for s, h in hosts.items()
                  if h['state'] == 'UP' and h.get('cap_disk')}
+    # NumInstancesFilter ledger: remaining VM slots per host (None =
+    # instance count unknown, constraint off for that host).
+    inst_left = {s: (max_inst - h['n_inst'])
+                 if (max_inst and h.get('n_inst') is not None)
+                 else None for s, h in hosts.items() if h['state'] == 'UP'}
 
     for short in to_patch:
         if short not in hosts:
@@ -462,6 +584,12 @@ def build_plan(hosts, to_patch, scope_label,
               f'{cd:.0f} GB (headroom {cd - ud:.0f} GB)')
     for h in down:
         print(f'NOTE: {h["short"]} is DOWN: capacity not counted')
+    for h in up:
+        if max_inst and h.get('n_inst') is not None \
+                and h['n_inst'] >= max_inst:
+            print(f'NOTE: {h["short"]} holds {h["n_inst"]} VMs, at the '
+                  f'scheduler cap max_instances_per_host ({max_inst}): it '
+                  f'cannot receive migrations (NumInstancesFilter)')
     for h in spares:
         if h['used_mb'] > 0:
             print(f'WARNING: {h["short"]} is DISABLED but still holds '
@@ -510,18 +638,29 @@ def build_plan(hosts, to_patch, scope_label,
     for step, h in enumerate(order, 1):
         unplaced = []
         assign = {}
+        # VMs should settle once: prefer targets that this plan will
+        # NOT drain in a later step (settled hosts — untouched ones and
+        # ones already emptied by an earlier step). Landing a VM on a
+        # future drain host means migrating it a second time; settled
+        # hosts (e.g. empty already-maintained ones) only lose worst-fit
+        # priority when their capacity genuinely cannot absorb the VM.
+        future = {f['short'] for f in order[step:]}
         for item in sorted(h['items'], key=lambda x: -x['ram_mb']):
             placed = False
-            for t in sorted(free, key=lambda n: -free[n]):
+            for t in sorted(free, key=lambda n: (n in future, -free[n])):
                 if (t == h['short'] or free[t] < item['ram_mb']
                         or free_vcpu[t] < item['vcpus']
                         or (t in free_disk
-                            and free_disk[t] < item.get('disk_gb', 0))):
+                            and free_disk[t] < item.get('disk_gb', 0))
+                        or (inst_left.get(t) is not None
+                            and inst_left[t] <= 0)):
                     continue
                 free[t] -= item['ram_mb']
                 free_vcpu[t] -= item['vcpus']
                 if t in free_disk:
                     free_disk[t] -= item.get('disk_gb', 0)
+                if inst_left.get(t) is not None:
+                    inst_left[t] -= 1
                 assign.setdefault(t, []).append(item)
                 placed = True
                 break
@@ -606,16 +745,40 @@ def action_plan():
         hosts = collect_hosts_offline(scope, remaining,
                                       prefetched_table_hosts=hosts_pre)
     else:
+        ctx = gather_context()
         hosts = {}
+        max_inst = MAX_INSTANCES_PER_HOST
+        cfgv = nc.get_config('openstack', 'max_instances_per_host')
+        if cfgv is not None:
+            max_inst = int(cfgv)
         for aggregate in sorted(agg_names):
-            hosts.update(collect_hosts(aggregate))
+            hosts.update(collect_hosts(aggregate, remaining, ctx,
+                                       max_inst))
     fix_label = 'maintenance by operator — ssh/ansible/console'
+    max_inst = MAX_INSTANCES_PER_HOST
+    if not getattr(options, 'offline', False):
+        cfgv = nc.get_config('openstack', 'max_instances_per_host')
+        if cfgv is not None:
+            max_inst = int(cfgv)   # 0 disables the constraint + the call
     build_plan(hosts, remaining, agg_label, fix_label, maintained,
-               options.batch)
+               options.batch, max_inst)
 
 
 # Run local function with the same name as the action
 action = locals().get('action_' + options.action)
 if not action:
     himutils.fatal("Function action_%s() not implemented" % options.action)
-action()
+try:
+    action()
+except BrokenPipeError:
+    pass
+finally:
+    # Output piped to less/head and the reader quit early: the failed
+    # write usually surfaces only at the shutdown flush (exit code 120
+    # plus an "Exception ignored" traceback). Flush here instead, and on
+    # EPIPE point stdout at /dev/null so the shutdown flush is silent.
+    try:
+        sys.stdout.flush()
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
