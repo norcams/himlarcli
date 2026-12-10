@@ -146,6 +146,14 @@ TELEMETRY_DAYS = 30
 # therefore --format json, does not depend on how wide the window is.
 TELEMETRY_BUCKETS = 120
 
+# The months --month takes, in order. A value is matched on its first
+# three letters, which is enough to tell every month from every other,
+# so that 'sep', 'september' and 'September' all name the same month.
+MONTH_NAMES = ('january', 'february', 'march', 'april', 'may', 'june',
+               'july', 'august', 'september', 'october', 'november',
+               'december')
+MONTH_SHORTEST = 3
+
 # What the telemetry collects, as series key -> (resource type, metric,
 # aggregation, unit, conversion). The conversion turns one raw gnocchi
 # value into the unit, given the collection interval: a gauge ignores
@@ -365,9 +373,7 @@ def action_project():
     if options.format == 'csv':
         himutils.fatal('csv cannot represent a nested project report, '
                        'use --format json')
-    if (options.start or options.end) and options.telemetry is None:
-        himutils.fatal('--start and --end set the telemetry period, '
-                       'add --telemetry to report it')
+    check_period_options()
     # Before the project lookup, so that a misspelled group fails at
     # once rather than after the first round of api calls.
     groups = telemetry_groups() if options.telemetry is not None else []
@@ -382,6 +388,33 @@ def action_project():
         print(json.dumps(report, indent=2))
         return
     output_project(report)
+
+def check_period_options():
+    """
+    Refuse the options that set the telemetry period when they cannot
+    be acted on, before any api call is made.
+
+    They only mean anything with --telemetry, and a period is either
+    named by the calendar or given outright, not both: --month and
+    --start would otherwise have to be ranked against one another, and
+    whichever lost would be ignored in silence.
+    """
+    given = [name for name, value in (('--month', options.month),
+                                      ('--year', options.year),
+                                      ('--start', options.start),
+                                      ('--end', options.end))
+             if value is not None]
+    if not given:
+        return
+    if options.telemetry is None:
+        himutils.fatal(f"the period set by {' and '.join(given)} is only "
+                       'reported with --telemetry, which was not given')
+    named = [name for name in given if name in ('--month', '--year')]
+    outright = [name for name in given if name in ('--start', '--end')]
+    if named and outright:
+        himutils.fatal('the period is set twice over, by '
+                       f"{' and '.join(named)} and by "
+                       f"{' and '.join(outright)}, use the one or the other")
 
 #---------------------------------------------------------------------
 # Resource listings
@@ -680,12 +713,17 @@ def collect_instances(project):
 
 def telemetry_period():
     """
-    Resolve --start and --end into the period to report, as a pair of
-    timezone aware UTC datetimes. With neither given the period is the
-    last TELEMETRY_DAYS days; with only --start it runs until now; with
+    Resolve the options that set the period to report into a pair of
+    timezone aware UTC datetimes.
+
+    --month and --year name a period by the calendar; --start and
+    --end give one outright. With none of them the period is the last
+    TELEMETRY_DAYS days; with only --start it runs until now; with
     only --end it runs for TELEMETRY_DAYS up to that end.
     """
     now = datetime.now(timezone.utc)
+    if options.month is not None or options.year is not None:
+        return calendar_period(now)
     start = parse_timestamp(options.start, '--start')
     end = parse_timestamp(options.end, '--end')
     if not start and not end:
@@ -698,6 +736,67 @@ def telemetry_period():
         himutils.fatal(f'the telemetry period starts at {fmt_time(start)} '
                        f'and ends at {fmt_time(end)}, which is not a period')
     return start, end
+
+def calendar_period(now):
+    """
+    The period --month and --year name.
+
+    --year on its own is a whole year and --month on its own a month,
+    and the two together a month of that year. A period that has not
+    ended yet is cut off at now rather than run to a date that has not
+    come, so that a chart of this month is not seven eighths empty.
+    """
+    year = calendar_year(now)
+    if options.month is None:
+        start = datetime(year, 1, 1, tzinfo=timezone.utc)
+        end = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        year, month = calendar_month(now, year)
+        start = datetime(year, month, 1, tzinfo=timezone.utc)
+        end = (datetime(year + 1, 1, 1, tzinfo=timezone.utc) if month == 12
+               else datetime(year, month + 1, 1, tzinfo=timezone.utc))
+    if start > now:
+        himutils.fatal(f'{fmt_time(start)} is in the future, and there is '
+                       'nothing to report for a period that has not begun')
+    return start, min(end, now)
+
+def calendar_year(now):
+    """The year --year names, which is this one unless it says."""
+    value = options.year
+    if value is None or value == 'current':
+        return now.year
+    value = value.strip()
+    if not re.fullmatch(r'\d{4}', value):
+        himutils.fatal(f'--year {value} is not a year, use four digits '
+                       f'such as {now.year}')
+    return int(value)
+
+def calendar_month(now, year):
+    """
+    The (year, month) --month names.
+
+    Given no name it is the month before this one, which in january is
+    december of the year before: given on its own, --month means the
+    month before this one and not a month of this year. That leaves it
+    saying nothing at all about which month of another year is meant,
+    so with --year it has to be named.
+    """
+    value = options.month
+    if value == 'previous':
+        if year != now.year:
+            himutils.fatal('--month needs the name of a month when --year '
+                           'names a year other than this one')
+        before = datetime(now.year, now.month, 1,
+                          tzinfo=timezone.utc) - timedelta(days=1)
+        return before.year, before.month
+    name = value.strip().lower()
+    found = [number for number, month in enumerate(MONTH_NAMES, start=1)
+             if len(name) >= MONTH_SHORTEST and month.startswith(name)]
+    if not found:
+        himutils.fatal(f'--month {value} is not a month, use '
+                       f'{MONTH_NAMES[0]} through {MONTH_NAMES[-1]}, or '
+                       f'the first {MONTH_SHORTEST} letters of one')
+    return year, found[0]
 
 def telemetry_groups():
     """

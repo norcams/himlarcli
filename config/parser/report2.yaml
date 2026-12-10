@@ -27,6 +27,27 @@ opt_args:
                  project, drawn as charts. Takes a comma separated list of
                  cpu, memory, disk and network, and reports all of them
                  when given no list'
+  '--month':
+    'sub':      ['project']
+    'dest':     'month'
+    'metavar':  '<month>'
+    'nargs':    '?'
+    'const':    'previous'
+    'help':     'report the telemetry of one calendar month, named as
+                 january through december or by its first three letters.
+                 Given on its own it is the month before this one. A month
+                 that has not ended is reported up until now. Only with
+                 --telemetry'
+  '--year':
+    'sub':      ['project']
+    'dest':     'year'
+    'metavar':  '<year>'
+    'nargs':    '?'
+    'const':    'current'
+    'help':     'report the telemetry of one calendar year, as four digits.
+                 Given on its own it is this year. With --month it says
+                 which year the month belongs to. A year that has not ended
+                 is reported up until now. Only with --telemetry'
   '--start':
     'sub':      ['project']
     'dest':     'start'
