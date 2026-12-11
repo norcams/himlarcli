@@ -23,10 +23,21 @@ opt_args:
     'const':    true
     'default':  false
     'help':     'One ./migrate.py instance command per target host with all instance IDs space separated, instead of one line per instance'
-  '--offline':
+  '--sensitive':
     'sub':      ['plan']
-    'dest':     'offline'
-    'action':   'store_const'
-    'const':    true
-    'default':  false
-    'help':     'Plan from pasted hypervisor.py list/instances output; flavor specs come from the repo config/flavors dir; needs no API access or config.ini'
+    'metavar':  'uuid-file'
+    'dest':     'sensitive'
+    'default':  null
+    'help':     'File of instance UUIDs (one per line) that tolerate live-migration network gaps poorly: still planned and counted for capacity, but their commands print last in each step under a COORDINATE FIRST note with project names'
+  '--parallel':
+    'sub':      ['plan']
+    'metavar':  'K'
+    'dest':     'parallel'
+    'default':  null
+    'help':     'Split the plan into K parallel lanes (default 1): drain hosts are assigned to K lanes with disjoint hosts, balanced by drained GB; each lane is a strict sequence to run in its own terminal, lanes run concurrently'
+  '--lane-out':
+    'sub':      ['plan']
+    'metavar':  'DIR'
+    'dest':     'lane_out'
+    'default':  null
+    'help':     'Also write one executable script per lane into DIR (lane-a.sh, lane-b.sh, ...); the plan still prints normally'

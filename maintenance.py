@@ -24,21 +24,23 @@ lines, a "# ready for maintenance" comment, ./hypervisor.py enable,
 ./maintenance.py mark). It performs no OpenStack changes of its own —
 the only API use is read-only queries for servers, flavors, aggregates
 and placement usage/inventories. The only file it ever writes is the
-local state/maintenance.json, and only from the mark/unmark actions.
+local state/maintenance.json (mark/unmark/clear actions, and the lane
+groups of plan --parallel).
 
-Run against live OpenStack (needs API access), or with --offline on any
-machine: paste hypervisor.py/flavor outputs when prompted, flavor specs
-come from the repo's config/flavors/.
+Run against live OpenStack (needs API access).
 
 Campaign resume: mark a host after it is maintained (mark / unmark,
 local state/maintenance.json); re-running plan replans the remaining
 hosts from current placement and prints the continued migrate.py
-commands — copy-paste them into another terminal.
+commands — copy-paste them into another terminal. With --parallel,
+each lane can be re-planned on its own (plan -a AGG <that lane's
+hosts>): the stored lane groups keep the other lanes' unfinished
+hosts out of both drain and landing.
 """
 
 import json
 import os
-import re
+import shlex
 import sys
 import threading
 import time
@@ -51,16 +53,14 @@ from himlarcli import utils as himutils
 parser = Parser()
 options = parser.parse_args()
 
-# mark/unmark and --offline planning need no cloud access at all;
-# plan needs them only for the live data path.
-if getattr(options, 'offline', False) or options.action != 'plan':
+# mark/unmark/clear need no cloud access at all; only plan does.
+if options.action != 'plan':
     kc = None
     nc = None
     logger = None
 else:
-    # Only the live-cloud path needs the himlarcli venv; --help,
-    # mark/unmark/clear and --offline planning run on any python that
-    # can import himlarcli.
+    # Only the live-cloud path needs the himlarcli venv; --help and
+    # mark/unmark/clear run on any python that can import himlarcli.
     tests.is_virtual_env()
     from himlarcli.keystone import Keystone
     from himlarcli.nova import Nova
@@ -68,185 +68,6 @@ else:
     logger = kc.get_logger()
     nc = Nova(options.config, debug=options.debug, log=logger)
 
-
-
-# ---------------------------------------------------------------------
-# Offline planning: parse pasted live-himlarcli output (no cloud access)
-# ---------------------------------------------------------------------
-def read_block(prompt):
-    print(f'\n>>> {prompt}')
-    print('    paste now, finish with a blank line (Ctrl-D also works)')
-    lines = []
-    while True:
-        try:
-            line = input()
-        except EOFError:
-            break
-        if not line.strip():
-            break
-        lines.append(line)
-    return '\n'.join(lines)
-
-
-def parse_hypervisor_table(text):
-    """'./hypervisor.py list --format table -a <agg> -v' rows."""
-    hosts = {}
-    for line in text.splitlines():
-        toks = line.split()
-        if len(toks) < 10 or toks[0] == 'NAME':
-            continue
-        fits = re.findall(r'(\d+) / (\d+) \((\d+(?:\.\d+)?)\)', line)
-        if len(fits) != 2:
-            continue
-        # columns: vCPUs then MEMORY (GiB), each "used / max (ratio)"
-        v_used, v_max, v_ratio = (float(x) for x in fits[0])
-        m_used, m_max, m_ratio = (float(x) for x in fits[1])
-        name, state, status = toks[0], toks[-2].upper(), toks[-1].upper()
-        aggregate = toks[1]
-        # 'VMs' column == hypervisor running_vms == host_state.num_instances,
-        # i.e. exactly what the scheduler's NumInstancesFilter checks.
-        n_inst = int(toks[2]) if toks[2].isdigit() else None
-        # NOTE: the hypervisor.py table shows max WITHOUT placement
-        # 'reserved' (see get_resource_usage); offline plans are up to
-        # reserved*ratio optimistic per host. Flag it once per paste.
-        hosts[name] = {
-            'short': name, 'fqdn': name, 'state': state, 'status': status,
-            'cap_mb': m_max * m_ratio * 1024, 'used_mb': m_used * 1024,
-            'cap_vcpu': v_max * v_ratio, 'used_vcpu': v_used,
-            'cap_disk': None, 'used_disk': 0, 'n_inst': n_inst,
-            'items': [], 'immovable': [], 'aggregate': aggregate,
-        }
-    if hosts:
-        himutils.warning(
-            'Offline table cannot show placement "reserved" inventory '
-            '(nova reserves reserved_host_memory_mb [4096 on every osl '
-            'compute] per '
-            'host); free RAM below is up to reserved x ratio too '
-            'optimistic — targets near full may refuse the migration.')
-    return hosts
-
-
-def load_flavor_specs():
-    """Flavor specs from the repo checkout itself (config/flavors/*.yaml),
-    nested as group -> name -> {vcpus, ram, disk}. No paste needed offline."""
-    import glob
-    import yaml
-    flavors = {}
-    pattern = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                           'config', 'flavors', '*.yaml')
-    for path in sorted(glob.glob(pattern)):
-        try:
-            data = yaml.safe_load(open(path))
-        except Exception as exc:
-            himutils.warning(f'Skipping flavor file {path}: {exc}')
-            continue
-        for entry in (data or {}).values():
-            if not isinstance(entry, dict):
-                continue
-            for name, spec in entry.items():
-                if isinstance(spec, dict) and 'ram' in spec:
-                    flavors[name] = {'ram_mb': spec['ram'] or 0,
-                                     'vcpus': spec.get('vcpus', 0) or 0,
-                                     'disk_gb': spec.get('disk', 0) or 0}
-    if not flavors:
-        himutils.fatal(f'No flavor specs found under {pattern}')
-    return flavors
-
-
-def parse_instances(text):
-    """'./hypervisor.py instances <host> --format csv':
-    uuid,name,STATE,flavor rows plus a final total,active,shutoff count line."""
-    rows, counts = [], None
-    uuid_re = re.compile(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
-    for line in text.splitlines():
-        parts = [p.strip() for p in line.strip().split(',')]
-        if len(parts) == 4 and uuid_re.match(parts[0]):
-            rows.append({'id': parts[0], 'name': parts[1],
-                         'state': parts[2].upper(), 'flavor': parts[3]})
-        elif len(parts) == 3 and all(p.isdigit() for p in parts):
-            counts = tuple(int(p) for p in parts)
-    if counts and counts[0] != len(rows):
-        himutils.warning(f'Pasted instance count {counts[0]} != '
-                         f'{len(rows)} parsed rows (active {counts[1]}, '
-                         f'shutoff {counts[2]}) — possible truncation')
-    return rows
-
-
-def collect_hosts_offline(scope, to_patch, prefetched_table_hosts=None):
-    hosts = prefetched_table_hosts or parse_hypervisor_table(read_block(
-        './hypervisor.py list --format table -a <aggregate> -v'))
-    if not hosts:
-        himutils.fatal('No host rows found in pasted table')
-    flavors = load_flavor_specs()
-    print(f'(flavor specs loaded from repo config/flavors: {len(flavors)} flavors)')
-    lumped = []
-    done_pasting = False
-    for short in sorted(to_patch):
-        if short not in hosts:
-            himutils.warning(f'{short}: not present in pasted table')
-            continue
-        if hosts[short]['status'] != 'ENABLED':
-            continue  # disabled spares are landing space, never prompted
-        rows = None
-        if not done_pasting:
-            text = read_block(
-                f'./hypervisor.py instances {short} --format csv'
-                '   (empty/blank line = no more pastes; the rest are'
-                ' planned as whole-host lumps)')
-            if text.strip():
-                rows = parse_instances(text)
-            else:
-                done_pasting = True
-        if rows is None:
-            # No instance list: plan the host's used totals as one lump.
-            # Conservative: one lump is harder to place than the real VMs,
-            # so a feasible plan stays feasible.
-            lumped.append(short)
-            hosts[short]['items'] = [{
-                'id': None, 'name': f'<bulk {short}>',
-                'ram_mb': int(hosts[short]['used_mb']),
-                'vcpus': int(hosts[short]['used_vcpu']), 'disk_gb': 0,
-                'flavor': 'lump (no list pasted)'}]
-            continue
-        items, immovable = [], []
-        for r in rows:
-            f = flavors.get(r['flavor'])
-            if not f:
-                himutils.warning(f'Unknown flavor {r["flavor"]} for {r["name"]}, '
-                                 f'counting as 0 MB')
-                f = {'ram_mb': 0, 'vcpus': 0, 'disk_gb': 0}
-            item = {'id': r['id'], 'name': r['name'],
-                    'ram_mb': f['ram_mb'],
-                    'vcpus': f['vcpus'], 'disk_gb': f['disk_gb'],
-                    'flavor': r['flavor']}
-            if r['state'] in ('ACTIVE', 'SHUTOFF', 'PAUSED'):
-                items.append(item)
-            else:
-                item['state'] = r['state']
-                immovable.append(item)
-        hosts[short]['items'] = items
-        hosts[short]['immovable'] = immovable
-    if lumped:
-        himutils.warning(f"{len(lumped)} host(s) without instance lists are "
-                         'planned as single whole-host lumps (their table '
-                         'totals): ' + ', '.join(lumped))
-    return hosts
-
-
-def resolve_scope_offline(hosts):
-    """Scope = table rows belonging to the -a aggregate, narrowed by
-    positional host names if given."""
-    scope = {h['short'] for h in hosts.values()
-             if h.get('aggregate') == options.aggregate}
-    if not scope:
-        himutils.fatal(f"No rows in pasted table belong to aggregate "
-                       f"'{options.aggregate}'")
-    if options.source:
-        unknown = sorted(set(options.source) - scope)
-        if unknown:
-            himutils.fatal(f'{unknown} not in aggregate {options.aggregate}')
-        scope &= set(options.source)
-    return scope
 
 
 # ---------------------------------------------------------------------
@@ -258,6 +79,13 @@ def resolve_scope_offline(hosts):
 # admits a destination only while num_instances < this value. Override
 # per cloud in config.ini: [openstack] max_instances_per_host = ...
 MAX_INSTANCES_PER_HOST = 150
+
+
+def short_name(fqdn):
+    """Host short name: first label of the FQDN. Generic across
+    domains (hypervisor hostnames are currently <name>.mgmt.<region>
+    .uhdc.no, but do not hardcode the suffix)."""
+    return fqdn.split('.')[0]
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           'state', 'maintenance.json')
@@ -315,8 +143,7 @@ def resolve_scope():
         himutils.fatal(f"Aggregate '{options.aggregate}' not found. "
                        'Specify one with -a, e.g.: plan -a central1 '
                        '[host ...]')
-    scope = {re.sub(r'\.mgmt\..+?\.uhdc\.no$', '', fqdn)
-             for fqdn in aggs[options.aggregate]}
+    scope = {short_name(fqdn) for fqdn in aggs[options.aggregate]}
     if options.source:
         unknown = sorted(set(options.source) - scope)
         if unknown:
@@ -378,8 +205,7 @@ def gather_context():
         flavor_specs[str(fl.id)] = spec
         flavor_specs[fl.name] = spec
 
-    # Project id -> name for the per-instance comments (one call; the
-    # offline path has no project column and simply omits it).
+    # Project id -> name for the per-instance comments (one call).
     project_names = {p.id: p.name for p in kc.get_all_projects()}
     return placement, flavor_specs, project_names
 
@@ -387,12 +213,11 @@ def gather_context():
 def collect_hosts(aggregate, to_patch, ctx, max_inst=MAX_INSTANCES_PER_HOST):
     """
     Gather hosts of an aggregate with placement usage (concurrently,
-    same pattern as hypervisor.py list -v). The per-host instance lists
-    are only fetched for the hosts being drained (to_patch): the
-    capacity ledger comes from placement alone, so a campaign resume
-    (one or two hosts left to drain) re-plans with 2 placement calls
-    per host instead of a full instance list for every host. Side
-    effect: the un-migratable-instance notes only cover drain targets.
+    same pattern as hypervisor.py list -v). One host-filtered instance
+    list per UP host: drain targets need the items, every other UP
+    host needs its DB VM count for the instance-slot ledger — the
+    novaclient hypervisor view here carries no running_vms at all, and
+    a whole-cell count sweep is too slow. Down hosts skip the call.
     Returns {short_name: host-dict}.
     """
     placement, flavor_specs, project_names = ctx
@@ -421,8 +246,15 @@ def collect_hosts(aggregate, to_patch, ctx, max_inst=MAX_INSTANCES_PER_HOST):
         usage = get_resource_usage(placement, host.id)
         t1 = time.perf_counter()
         instances = []
-        if re.sub(r'\.mgmt\..+?\.uhdc\.no$', '',
-                  host.hypervisor_hostname) in to_patch:
+        if host.state != 'down':
+            # One host-filtered server list per UP host. Drain targets
+            # need the instance items; every other UP host needs the
+            # COUNT: the slot ledger (NumInstancesFilter vs
+            # max_instances_per_host) is modelled from the DB count —
+            # this python-novaclient's hypervisor view carries NO
+            # running_vms field at all (verified 2026-12-11 on
+            # bgo-proxy-01: all 124 hypervisor objects lack usage
+            # fields), and a whole-cell fallback sweep is too slow.
             instances = nc.get_all_instances(search_opts={
                 'all_tenants': 1, 'host': host.hypervisor_hostname})
             t2 = time.perf_counter()
@@ -436,47 +268,24 @@ def collect_hosts(aggregate, to_patch, ctx, max_inst=MAX_INSTANCES_PER_HOST):
                 timed['placement'] += t1 - t0
         return host, usage, instances
 
-    # Instance COUNTS for every host come from one hypervisor-detail
-    # call: running_vms is the exact number the scheduler's
-    # NumInstancesFilter compares against max_instances_per_host
-    # (num_instances < max). It can be slow on a large cell (reads
-    # every compute node), so it runs INSIDE the gather pool, overlapped
-    # with the per-host placement calls, instead of serializing first.
-    def hv_detail():
-        t0 = time.perf_counter()
-        hvs = nc.get_hosts(detailed=True)
-        return hvs, time.perf_counter() - t0
-    # max_inst falsy (config.ini max_instances_per_host = 0): instance
-    # counts (and this endpoint, the likeliest slow call) are skipped.
-
     hosts = {}
     t0 = time.perf_counter()
     host_objs = nc.get_aggregate_hosts(aggregate=aggregate, detailed=False)
     t_agg = time.perf_counter() - t0
     with ThreadPoolExecutor(max_workers=10) as executor:
-        hv_future = executor.submit(hv_detail) if max_inst else None
         t0 = time.perf_counter()
         results = list(executor.map(gather, host_objs))
         t_gather = time.perf_counter() - t0
-        hvs, t_hv = hv_future.result() if hv_future else ([], 0.0)
-
-    n_inst_by_host = {}
-    for hv in hvs:
-        hn = getattr(hv, 'hypervisor_hostname', None) or \
-             getattr(getattr(hv, 'service', None), 'host', None)
-        if hn:
-            n_inst_by_host[hn] = getattr(hv, 'running_vms', None)
 
     himutils.info(
-        f'Live gather: aggregate-hosts {t_agg:.1f}s, hypervisor-detail '
-        f'{t_hv:.1f}s (overlapped), per-host calls {t_gather:.1f}s wall '
-        f'(placement {2 * len(host_objs)} calls {timed["placement"]:.1f}s, '
-        f'nova-list {timed["nova_calls"]} calls {timed["nova"]:.1f}s; '
-        f'sums, running 10-wide)')
+        f'Live gather: aggregate-hosts {t_agg:.1f}s, per-host calls '
+        f'{t_gather:.1f}s wall (placement {2 * len(host_objs)} calls '
+        f'{timed["placement"]:.1f}s, nova-list {timed["nova_calls"]} calls '
+        f'{timed["nova"]:.1f}s; sums, running 10-wide)')
 
     for host, usage, instances in results:
             fqdn = host.hypervisor_hostname
-            short = re.sub(r'\.mgmt\..+?\.uhdc\.no$', '', fqdn)
+            short = short_name(fqdn)
             items, immovable = [], []
             for inst in instances:
                 f = flavor_of(inst)
@@ -494,10 +303,19 @@ def collect_hosts(aggregate, to_patch, ctx, max_inst=MAX_INSTANCES_PER_HOST):
                 else:
                     item['state'] = state
                     immovable.append(item)
+            # Slot ledger source: DB count of assigned instances, same
+            # counting rule as the scheduler's Stats counter (counts
+            # shutoff/paused, excludes shelved_offloaded).
+            n_inst = None
+            if host.state != 'down':
+                n_inst = sum(
+                    1 for inst in instances
+                    if getattr(inst, 'OS-EXT-STS:vm_state',
+                               '') != 'shelved_offloaded')
             hosts[short] = {
                 'short': short, 'fqdn': fqdn,
                 'state': host.state.upper(), 'status': host.status.upper(),
-                'n_inst': n_inst_by_host.get(fqdn, n_inst_by_host.get(short)),
+                'n_inst': n_inst,
                 'cap_mb': ((usage['mem_max'] - usage['mem_reserved'])
                            * usage['mem_ratio']),
                 'used_mb': usage['mem_used'],
@@ -513,16 +331,42 @@ def collect_hosts(aggregate, to_patch, ctx, max_inst=MAX_INSTANCES_PER_HOST):
     return hosts
 
 
+def update_lane_state(agg_label, new_groups):
+    """Store (new_groups truthy) or drop the stored lane groups of one
+    aggregate. Only full-scope plan runs call this; lane-scoped re-runs
+    only read the state. State is re-read immediately before writing so
+    marks written by a concurrent lane terminal are never lost:
+    planner-side writes touch ONLY the '_lanes' key — only
+    clear/unmark touch marks. Returns True if anything was written."""
+    st = load_state()
+    if new_groups:
+        st.setdefault('_lanes', {})[agg_label] = new_groups
+    elif isinstance(st.get('_lanes'), dict) and agg_label in st['_lanes']:
+        st['_lanes'].pop(agg_label)
+        if not st['_lanes']:
+            del st['_lanes']
+    else:
+        return False
+    save_state(st)
+    return True
+
+
 def build_plan(hosts, to_patch, scope_label,
                fix_label='manual SSH or ansible', maintained=None,
-               batch=False, max_inst=MAX_INSTANCES_PER_HOST):
-    # Returns steps: [{'short': host, 'assign': {target: [item]}, 'unplaced': [item]}]
+               batch=False, max_inst=MAX_INSTANCES_PER_HOST,
+               sensitive=None, parallel=1, lane_out=None,
+               exclude=(), lane_record=None, replan_opts=''):
+    # Returns steps: [{'short': host, 'assign': {target: [item]}, 'unplaced':
+    # [item], 'lines': [...], 'used_gb': GB}]
     # maintained: hosts already serviced this campaign (skipped, landing space)
+    # parallel: K>1 groups steps into K lanes (disjoint drain hosts,
+    # balanced by drained GB); K=1 (default) output is unchanged.
+    # lane_out: DIR also writes one executable script per lane.
     """
     hosts: {short: {short, fqdn, state, status, cap_mb, used_mb, cap_vcpu,
                     used_vcpu, items[{name,ram_mb,vcpus}], immovable}}
     to_patch: set of short names to drain (others only landing space).
-    Prints the plan; no OpenStack calls: testable offline.
+    Prints the plan; no OpenStack calls: unit-testable.
 
     Order: drain hosts by ascending used RAM. Aggregate feasibility is
     order independent (draining i needs c_i + U <= C regardless of prior
@@ -545,7 +389,15 @@ def build_plan(hosts, to_patch, scope_label,
     host sitting at exactly the cap cannot receive anything however
     empty it looks in RAM/vCPU. Hosts without DISK_GB inventory (central disk)
     have no disk constraint.
+    sensitive: optional set of instance UUIDs whose migrations tolerate a
+    network gap poorly. Packing/assignment is deliberately unchanged
+    (sensitivity must not degrade fit quality); only the PRINTED commands
+    change: flagged instances are emitted last within each target under a
+    'COORDINATE FIRST' note naming the owning projects, so the operator
+    can run the bulk and arrange windows meanwhile.
     """
+    sens = sensitive or set()
+    n_sens = 0
     up = [h for h in hosts.values() if h['state'] == 'UP']
     drain = [h for h in up if h['status'] == 'ENABLED' and h['short'] in to_patch]
     spares = [h for h in up if h['status'] == 'DISABLED']
@@ -584,12 +436,21 @@ def build_plan(hosts, to_patch, scope_label,
               f'{cd:.0f} GB (headroom {cd - ud:.0f} GB)')
     for h in down:
         print(f'NOTE: {h["short"]} is DOWN: capacity not counted')
+    if exclude:
+        print('NOTE: pending host(s) of other stored lane(s) excluded '
+              'from this run (neither drained nor landing space, that '
+              'lane is still in progress): ' + ', '.join(sorted(exclude)))
     for h in up:
         if max_inst and h.get('n_inst') is not None \
                 and h['n_inst'] >= max_inst:
             print(f'NOTE: {h["short"]} holds {h["n_inst"]} VMs, at the '
                   f'scheduler cap max_instances_per_host ({max_inst}): it '
                   f'cannot receive migrations (NumInstancesFilter)')
+        elif max_inst and h.get('n_inst') is None:
+            print(f'WARNING: {h["short"]}: instance count UNKNOWN '
+                  f'(no running_vms, no DB fallback): the cap '
+                  f'max_instances_per_host={max_inst} cannot be enforced '
+                  f'here — verify this host before migrating into it')
     for h in spares:
         if h['used_mb'] > 0:
             print(f'WARNING: {h["short"]} is DISABLED but still holds '
@@ -627,11 +488,12 @@ def build_plan(hosts, to_patch, scope_label,
     # Drain smallest-used first; worst-fit: biggest VM first onto the target
     # with the most free RAM
     order = sorted(drain, key=lambda h: h['used_mb'])
+    patched = {h['short'] for h in order}
     if maintained:
         print('Maintained and skipped (replanned from live state): '
               + ', '.join(sorted(maintained)))
     print('\nDrain order (ascending used RAM): '
-          + ', '.join(h['short'].replace('osl-compute-', '') for h in order)
+          + ', '.join(h['short'] for h in order)
           + '\n')
 
     failed, steps = [], []
@@ -645,10 +507,20 @@ def build_plan(hosts, to_patch, scope_label,
         # hosts (e.g. empty already-maintained ones) only lose worst-fit
         # priority when their capacity genuinely cannot absorb the VM.
         future = {f['short'] for f in order[step:]}
+        # In parallel mode also prefer targets that NO step of the plan
+        # drains: a step that lands VMs only on never-drained hosts has
+        # no ordering dependency on any other step and can run in its
+        # own lane concurrently. Drained-earlier hosts stay allowed as
+        # fallback (they create a same-lane chain dependency).
+        if parallel > 1:
+            rank = lambda n: (n in patched, n in future, -free[n])
+        else:
+            rank = lambda n: (n in future, -free[n])
         for item in sorted(h['items'], key=lambda x: -x['ram_mb']):
             placed = False
-            for t in sorted(free, key=lambda n: (n in future, -free[n])):
-                if (t == h['short'] or free[t] < item['ram_mb']
+            for t in sorted(free, key=rank):
+                if (t == h['short'] or t in exclude
+                        or free[t] < item['ram_mb']
                         or free_vcpu[t] < item['vcpus']
                         or (t in free_disk
                             and free_disk[t] < item.get('disk_gb', 0))
@@ -667,50 +539,194 @@ def build_plan(hosts, to_patch, scope_label,
             if not placed:
                 unplaced.append(item)
         used_gb = sum(i['ram_mb'] for i in h['items']) / 1024
-        print(f'# Step {step:2d}: drain {h["short"]} '
-              f'({len(h["items"])} VMs, {used_gb:.0f} GB)')
-        print(f'./hypervisor.py disable {h["short"]}   '
-              f'# first: stop new scheduling')
-        print('# run these migrations (e.g. in another terminal):')
+        blk = []
+        blk.append(f'# Step {step:2d}: drain {h["short"]} '
+                   f'({len(h["items"])} VMs, {used_gb:.0f} GB)')
+        blk.append(f'./hypervisor.py disable {h["short"]}   '
+                   f'# first: stop new scheduling')
+        blk.append('# run these migrations (e.g. in another terminal):')
+        coord = ('# NOTE COORDINATE FIRST: live-migration sensitive '
+                 '(network gap) — agree a window with the owners:')
         for t, moved in assign.items():
+            flagged = [i for i in moved if i.get('id') in sens]
+            norm = [i for i in moved if i.get('id') not in sens]
             if batch:
-                ids = [i['id'] for i in moved if i.get('id')]
+                ids = [i['id'] for i in norm if i.get('id')]
                 if ids:
-                    print(f'./migrate.py instance ' + ' '.join(ids) +
-                          f' {t} --assume-yes   # {len(ids)} VM(s)')
-            for i in moved:
+                    blk.append('./migrate.py instance ' + ' '.join(ids) +
+                               f' {t} --assume-yes   # {len(ids)} VM(s)')
+            for i in norm:
                 if not i.get('id'):
-                    print(f'# lump, no list pasted: '
-                          f'./migrate.py drain {h["short"]} --assume-yes  '
-                          f'# {i["ram_mb"]/1024:.0f} GB')
+                    blk.append(f'# lump, no list pasted: '
+                               f'./migrate.py drain {h["short"]} --assume-yes  '
+                               f'# {i["ram_mb"]/1024:.0f} GB')
                 elif not batch:
                     proj = f'  ({i["project"]})' if i.get('project') else ''
-                    print(f'./migrate.py instance {i["id"]} {t} --assume-yes   '
-                          f'# {i["name"]}{proj}  {i.get("flavor", "?")}  '
-                          f'{i["vcpus"]} vCPU  {i["ram_mb"]/1024:.0f} GB')
+                    blk.append(f'./migrate.py instance {i["id"]} {t} '
+                               f'--assume-yes   '
+                               f'# {i["name"]}{proj}  {i.get("flavor", "?")}  '
+                               f'{i["vcpus"]} vCPU  {i["ram_mb"]/1024:.0f} GB')
+            if flagged:
+                n_sens += len(flagged)
+                blk.append(coord)
+                if batch:
+                    fids = [i['id'] for i in flagged]
+                    projs = ', '.join(sorted({i.get('project') or '?'
+                                              for i in flagged}))
+                    blk.append('./migrate.py instance ' + ' '.join(fids) +
+                               f' {t} --assume-yes   # {len(fids)} SENSITIVE '
+                               f'VM(s), projects: {projs}')
+                else:
+                    for i in flagged:
+                        proj = f'  ({i["project"]})' if i.get('project') else ''
+                        blk.append(f'./migrate.py instance {i["id"]} {t} '
+                                   f'--assume-yes   '
+                                   f'# {i["name"]}{proj}  '
+                                   f'{i.get("flavor", "?")}  '
+                                   f'{i["vcpus"]} vCPU  '
+                                   f'{i["ram_mb"]/1024:.0f} GB')
 
         if unplaced:
-            print(f'    !! no fit for: '
-                  + ', '.join(f'{i["name"]} ({i["ram_mb"]/1024:.0f} GB)'
-                              for i in unplaced))
+            blk.append(f'    !! no fit for: '
+                       + ', '.join(f'{i["name"]} ({i["ram_mb"]/1024:.0f} GB)'
+                                   for i in unplaced))
             failed.append(h['short'])
-        print(f'# >>> {h["short"]} is now EMPTY and DISABLED: ready for '
-              f'maintenance ({fix_label})')
-        print(f'# >>> once maintenance is done and nova-compute is back up:')
-        print(f'./hypervisor.py enable {h["short"]}')
-        print(f'./maintenance.py mark {h["short"]}   '
-              f'# next plan run will resume past this host')
+        blk.append(f'# >>> {h["short"]} is now EMPTY and DISABLED: ready for '
+                   f'maintenance ({fix_label})')
+        blk.append(f'# >>> once maintenance is done and nova-compute is '
+                   f'back up:')
+        blk.append(f'./hypervisor.py enable {h["short"]}')
+        blk.append(f'./maintenance.py mark {h["short"]}   '
+                   f'# next plan run will resume past this host')
         # host returns after fix, empty
         free[h['short']] = h['cap_mb']
         free_vcpu[h['short']] = h['cap_vcpu']
         if h['short'] in free_disk:
             free_disk[h['short']] = h['cap_disk']
         steps.append({'short': h['short'], 'assign': assign,
-                      'unplaced': unplaced})
+                      'unplaced': unplaced, 'lines': blk,
+                      'used_gb': used_gb})
 
+    # Lanes: K>1 groups steps into lanes that run CONCURRENTLY in
+    # separate terminals. Safety condition: a migration landing on a
+    # host that another step drains is only safe if that step completed
+    # first in the SAME lane (host emptied, maintained, re-enabled);
+    # across concurrent lanes the ordering is unknown, so dependent
+    # steps must share a lane. Build dependency edges step ->
+    # step-draining-its-landing-host; the connected components
+    # ("chains") are the atomic lane units, and their count is the
+    # maximum number of concurrent-safe lanes. Parallel packing
+    # already prefers never-drained targets to maximize independence.
+    # Caveat that stays true: during pre-copy placement holds each
+    # migrating VM on source AND target, so instantaneous usage is up
+    # to K lanes' in-flight VM RAM above plan numbers — swallowed by
+    # headroom since targets are never planned near-full. Run ONE plan;
+    # lanes must not re-plan while other lanes work, and each host is
+    # marked only by its own lane.
+    drain_at = {s['short']: i for i, s in enumerate(steps)}
+    parent = list(range(len(steps)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, s in enumerate(steps):
+        for t in s['assign']:
+            j = drain_at.get(t)
+            if j is not None:
+                a, b = find(i), find(j)
+                if a != b:
+                    parent[a] = b
+    comp = {}
+    for i in range(len(steps)):
+        comp.setdefault(find(i), []).append(i)
+    chains = [sorted(c) for c in comp.values()]
+
+    k = 1 if parallel <= 1 else min(parallel, len(chains))
+    lanes = [list(range(len(steps)))]
+    if k > 1:
+        lanes = [[] for _ in range(k)]
+        chain_gb = [sum(steps[i]['used_gb'] for i in c) for c in chains]
+        load = [0.0] * k
+        cnt = [0] * k
+        # greedy: whole chains, largest first, into the lightest lane;
+        # ties in GB (e.g. zero-VM drains) spread by chain count so no
+        # lane is left empty while chains remain
+        for c in sorted(range(len(chains)), key=lambda c: -chain_gb[c]):
+            j = min(range(k), key=lambda n: (load[n], cnt[n]))
+            lanes[j].extend(chains[c])
+            load[j] += chain_gb[c]
+            cnt[j] += 1
+        for lane in lanes:
+            lane.sort()          # keep global step order within a lane
+    names = [chr(ord('A') + j) for j in range(k)]
+    if lane_record is not None and k > 1:
+        # Persistable lane membership: action_plan stores this in the
+        # state file so a per-lane re-plan knows which other-lane hosts
+        # are still in progress and must be excluded.
+        lane_record[scope_label] = {
+            names[j]: [steps[i]['short'] for i in lane]
+            for j, lane in enumerate(lanes)}
+    if parallel > 1 and len(chains) < parallel:
+        print(f'NOTE: migrations land on hosts that other steps drain: '
+              f'this plan has only {len(chains)} independent chain(s), '
+              f'so the maximum safe number of concurrent lanes is '
+              f'{len(chains)} (requested {parallel})'
+              + (': run it as one sequential lane.' if len(chains) == 1
+                 else '.'))
+        print()
+    if k > 1:
+        print(f'Lanes ({k} lanes, whole dependency chains kept per lane, '
+              f'balanced by GB — up to {len(chains)} concurrent-safe '
+              'lanes possible here; one terminal per lane, run them '
+              'concurrently):')
+        for j, lane in enumerate(lanes):
+            print(f'  LANE {names[j]}: '
+                  f'{", ".join(steps[i]["short"] for i in lane)} '
+                  f'({load[j]:.0f} GB)')
+        print()
+        print('Re-plan inside a lane (after marking each finished step; '
+              'pending hosts of the other lanes are auto-excluded from '
+              'drain and landing):')
+        for j, lane in enumerate(lanes):
+            print(f'  lane {names[j]}: ./maintenance.py plan -a '
+                  + scope_label + replan_opts + ' '
+                  + ' '.join(steps[i]['short'] for i in lane))
+        print()
+    for j, lane in enumerate(lanes):
+        if k > 1:
+            print(f'# ===== LANE {names[j]}: run these steps in order '
+                  f'=====', flush=False)
+        for i in lane:
+            for ln in steps[i]['lines']:
+                print(ln)
+        if k > 1:
+            print()
+
+    if n_sens:
+        print(f'# NOTE: {n_sens} sensitive migration(s) flagged above — '
+              f'notify the listed projects and agree windows before '
+              f'running those lines')
     print('-----')
     print('Plan feasible: '
           + (f'NO, steps for: {", ".join(failed)}' if failed else 'yes, all steps'))
+    if lane_out and steps:
+        os.makedirs(lane_out, exist_ok=True)
+        written = []
+        for j, lane in enumerate(lanes):
+            path = os.path.join(lane_out, f'lane-{names[j].lower()}.sh')
+            with open(path, 'w') as f:
+                f.write('#!/usr/bin/env bash\n')
+                f.write(f'# maintenance lane {names[j]}: '
+                        + ', '.join(steps[i]['short'] for i in lane) + '\n')
+                for i in lane:
+                    for ln in steps[i]['lines']:
+                        f.write(ln + '\n')
+            os.chmod(path, 0o755)
+            written.append(path)
+        print('# lane scripts written: ' + ' '.join(written))
     return steps
 
 
@@ -721,18 +737,30 @@ def action_plan():
     if not options.aggregate:
         himutils.fatal('Specify an aggregate with -a, e.g.: '
                        'plan -a central1 [host ...]')
-    if getattr(options, 'offline', False):
-        hosts_pre = parse_hypervisor_table(read_block(
-            f'./hypervisor.py list --format table -a {options.aggregate} -v'))
-        scope = resolve_scope_offline(hosts_pre)
-        agg_label = options.aggregate
-    else:
-        scope, agg_names = resolve_scope()
-        agg_label = ','.join(sorted(agg_names))
+    scope, agg_names = resolve_scope()
+    agg_label = ','.join(sorted(agg_names))
 
     state = load_state()
     maintained = {s_ for s_ in scope if s_ in state}
-    remaining = scope - maintained
+    # Per-lane re-planning: when lane groups are stored (plan --parallel
+    # printed them), hosts of the OTHER lanes that are not marked yet are
+    # still being worked in another terminal: exclude them from drain and
+    # from landing, exactly the guarantee the printed plan was built on.
+    lanes_map = state.get('_lanes', {}).get(agg_label, {})
+    mine = set(options.source) if options.source else set()
+    pending_other = set()
+    if mine:
+        pending_other = {s_ for grp in lanes_map.values()
+                         for s_ in grp
+                         if s_ in scope and s_ not in maintained
+                         and s_ not in mine}
+    elif lanes_map:
+        groups = '; '.join(f'{n}: {", ".join(g)}'
+                           for n, g in sorted(lanes_map.items()))
+        himutils.info('Stored lane groups active for this aggregate — '
+                      're-plan a single lane with plan -a '
+                      f'{agg_label} <lane hosts>. Groups: {groups}')
+    remaining = (scope - maintained) - pending_other
     if maintained:
         himutils.info(f'Resuming: {len(maintained)} host(s) already marked as '
                       f'maintained, planning the remaining {len(remaining)}')
@@ -741,27 +769,65 @@ def action_plan():
                       'Use unmark to redo one.')
         return
 
-    if getattr(options, 'offline', False):
-        hosts = collect_hosts_offline(scope, remaining,
-                                      prefetched_table_hosts=hosts_pre)
-    else:
-        ctx = gather_context()
-        hosts = {}
-        max_inst = MAX_INSTANCES_PER_HOST
-        cfgv = nc.get_config('openstack', 'max_instances_per_host')
-        if cfgv is not None:
-            max_inst = int(cfgv)
-        for aggregate in sorted(agg_names):
-            hosts.update(collect_hosts(aggregate, remaining, ctx,
-                                       max_inst))
-    fix_label = 'maintenance by operator — ssh/ansible/console'
+    ctx = gather_context()
+    hosts = {}
     max_inst = MAX_INSTANCES_PER_HOST
-    if not getattr(options, 'offline', False):
-        cfgv = nc.get_config('openstack', 'max_instances_per_host')
-        if cfgv is not None:
-            max_inst = int(cfgv)   # 0 disables the constraint + the call
+    cfgv = nc.get_config('openstack', 'max_instances_per_host')
+    if cfgv is not None:
+        max_inst = int(cfgv)   # 0 disables the constraint + the call
+    for aggregate in sorted(agg_names):
+        hosts.update(collect_hosts(aggregate, remaining, ctx, max_inst))
+    fix_label = 'maintenance by operator — ssh/ansible/console'
+    sens = set()
+    sensfile = getattr(options, 'sensitive', None)
+    if sensfile:
+        try:
+            with open(sensfile) as fh:
+                for tok in fh.read().replace(',', ' ').split():
+                    sens.add(tok.strip())
+        except OSError as exc:
+            himutils.fatal(f'Cannot read --sensitive file: {exc}')
+        known = {i['id'] for hh in hosts.values()
+                 for i in hh['items'] if i.get('id')}
+        stale = sorted(sens - known)
+        if stale:
+            himutils.warning(
+                f'--sensitive: {len(stale)} UUID(s) not found in scope '
+                f'(stale list?): {" ".join(stale[:10])}')
+            sens -= set(stale)
+    parallel = 1
+    par = getattr(options, 'parallel', None)
+    if par is not None:
+        try:
+            parallel = int(par)
+        except ValueError:
+            himutils.fatal(f'--parallel needs an integer, got: {par!r}')
+        if parallel < 1:
+            himutils.fatal('--parallel needs K >= 1')
+    lane_out = getattr(options, 'lane_out', None)
+    # options that shape the plan and must survive a per-lane re-run
+    # (--parallel deliberately not inherited: a lane is one sequence)
+    replan_opts = ' --batch' if options.batch else ''
+    if sensfile:
+        replan_opts += f' --sensitive {shlex.quote(str(sensfile))}'
+    lane_rec = {}
     build_plan(hosts, remaining, agg_label, fix_label, maintained,
-               options.batch, max_inst)
+               options.batch, max_inst, sens,
+               parallel=parallel, lane_out=lane_out,
+               exclude=pending_other, lane_record=lane_rec,
+               replan_opts=replan_opts)
+    if not mine:
+        # Only a full-scope run owns the campaign lane split: with
+        # --parallel it (re)defines the groups, without it the split is
+        # dropped. A lane-scoped re-run never writes the state.
+        new = lane_rec.get(agg_label)
+        if update_lane_state(agg_label, new):
+            himutils.info(
+                'Lane groups stored for per-lane re-planning '
+                f'({STATE_FILE}); clear resets the campaign'
+                if new else
+                'Stored lane groups for this aggregate dropped: '
+                'planning it as one sequential campaign')
 
 
 # Run local function with the same name as the action
