@@ -1,0 +1,201 @@
+---
+type: 'uio-usitified'
+images:
+  'uio_usitified_rhel_8':
+    'name':             'UiO Usitified RHEL 8'
+    'depricated':       'Outdated (UiO Usitified RHEL 8)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/rhel8-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_rhel_9':
+    'name':             'UiO Usitified RHEL 9'
+    'depricated':       'Outdated (UiO Usitified RHEL 9)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/rhel9-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_rhel_10':
+    'name':             'UiO Usitified RHEL 10'
+    'depricated':       'Outdated (UiO Usitified RHEL 10)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/rhel10-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_debian_12':
+    'name':             'UiO Usitified Debian 12'
+    'depricated':       'Outdated (UiO Usitified Debian 12)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/debian12-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_debian_13':
+    'name':             'UiO Usitified Debian 13'
+    'depricated':       'Outdated (UiO Usitified Debian 13)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/debian13-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_ubuntu_2204':
+    'name':             'UiO Usitified Ubuntu 22.04'
+    'depricated':       'Outdated (UiO Usitified Ubuntu 22.04)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/ubuntu22-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_ubuntu_2404':
+    'name':             'UiO Usitified Ubuntu 24.04'
+    'depricated':       'Outdated (UiO Usitified Ubuntu 24.04)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/ubuntu24-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_ubuntu_2604':
+    'name':             'UiO Usitified Ubuntu 26.04'
+    'depricated':       'Outdated (UiO Usitified Ubuntu 26.04)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/ubuntu26-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'
+  'uio_usitified_fedora':
+    'name':             'UiO Usitified Fedora'
+    'depricated':       'Outdated (UiO Usitified Fedora)'
+    's3':
+      'config':   'uio_s3_images'
+      'bucket':   'iti-ops-smia'
+      'prefix':   'osp-forge/dev'
+      'manifest': 'channels/fedora-current-usitified/stable.json'
+    'min_ram':          2048
+    'min_disk':         50
+    'visibility':       'shared'
+    'owner':            'nrec-images'
+    'properties':
+      'hw_disk_bus':               'scsi'
+      'hw_scsi_model':             'virtio-scsi'
+      'hw_qemu_guest_agent':       'yes'
+      'hw_machine_type':           'q35'
+      'hw_firmware_type':          'uefi'
+      'hw_vif_multiqueue_enabled': 'yes'
+      'hw_require_fsfreeze':       'yes'
+      'os_require_quiesce':        'yes'
+      'os_type':                   'linux'

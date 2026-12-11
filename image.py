@@ -11,6 +11,7 @@ from himlarcli.glance import Glance
 from himlarcli.parser import Parser
 from himlarcli.printer import Printer
 from himlarcli import utils as utils
+from himlarcli.s3_images import download_s3_image
 
 parser = Parser()
 options = parser.parse_args()
@@ -27,7 +28,7 @@ gc = utils.get_client(Glance, options, logger)
 distros = {'fedora': 0, 'centos': 0, 'ubuntu': 0, 'debian': 0, 'cirros': 0, 'windows': 0}
 
 # Mandatory image attributes
-mandatory = ['latest', 'url', 'name', 'min_ram', 'min_disk', 'depricated']
+mandatory = ['name', 'min_ram', 'min_disk', 'depricated']
 
 def action_grant():
     set_access('grant')
@@ -213,7 +214,8 @@ def action_update():
         if options.name and name != options.name:
             kc.debug_log('dropped {}: image name spesified'.format(name))
             continue
-        if not bool(all(k in image_data for k in mandatory)):
+        if (not all(k in image_data for k in mandatory) or
+                ('s3' not in image_data and not all(k in image_data for k in ('url', 'latest')))):
             kc.debug_log('missing attributes in image hash for {}'.format(name))
             continue
         update_image(name, image_data, image_type)
@@ -243,16 +245,22 @@ def get_image_usage(detailed=False):
     return image_usage
 
 def update_image(name, image_data, image_type):
-    if 'checksum' in image_data and 'checksum_file' in image_data:
-        checksum_url = "%s%s" % (image_data['url'], image_data['checksum_file'])
-        checksum_type = image_data['checksum']
+    if 's3' in image_data:
+        s3_config = image_data['s3']
+        credentials = kc.get_config_section(s3_config.get('config', 'uio_s3_images'))
+        imagefile = download_s3_image(s3_config, credentials, logger,
+                                      utils.get_abs_path('.'))
     else:
-        checksum_type = checksum_url = None
-    url = (image_data['url'] + image_data['latest'])
-    imagefile = utils.download_file(image_data['latest'], url, logger,
-                                    checksum_type, checksum_url, 10000)
+        if 'checksum' in image_data and 'checksum_file' in image_data:
+            checksum_url = "%s%s" % (image_data['url'], image_data['checksum_file'])
+            checksum_type = image_data['checksum']
+        else:
+            checksum_type = checksum_url = None
+        url = image_data['url'] + image_data['latest']
+        imagefile = utils.download_file(image_data['latest'], url, logger,
+                                        checksum_type, checksum_url, 10000)
     if not imagefile: # if download or checksum failed
-        kc.debug_log('download {} failed'.format(url))
+        logger.error('Download or verification failed for image %s', name)
         return
     # set tags
     tags = list()
@@ -265,10 +273,10 @@ def update_image(name, image_data, image_type):
     if images and len(images) == 1:
         kc.debug_log('image {} found'.format(name))
         same_image = True
-        if 'builder_checksum' in image_data:
+        if 'builder_checksum' in image_data and 's3' not in image_data:
             checksum_file = '{}{}'.format(image_data['url'], image_data['builder_checksum'])
             same_image = utils.compare_checksum(images[0]['checksum'], checksum_file ,logger)
-        if same_image is None or 'builder_checksum' not in image_data:
+        if same_image is None or 'builder_checksum' not in image_data or 's3' in image_data:
             kc.debug_log('manual checksum needed on downloaded image')
             checksum = utils.checksum_file(imagefile, 'md5')
             if checksum != images[0]['checksum']:
@@ -277,6 +285,11 @@ def update_image(name, image_data, image_type):
         if not same_image:
             kc.debug_log('update image: new checksum found {}'.format(images[0]['checksum']))
             result = create_image(name, imagefile, image_data, image_type)
+            if not result and not options.dry_run:
+                logger.error('Could not create replacement image %s; keeping the current image', name)
+                if not options.skip_cleanup and os.path.isfile(imagefile):
+                    os.remove(imagefile)
+                return
             timestamp = datetime.utcnow().replace(microsecond=0).isoformat()
             gc.update_image(image_id=images[0]['id'],
                             name=image_data['depricated'],
