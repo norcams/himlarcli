@@ -308,6 +308,38 @@
   {{ telemetry.allocated_vcpus }} allocated vCPUs,
   {{ '%.0f' | format(telemetry.allocated_memory_mib / 1024) }} GiB allocated memory.
 </p>
+{% if usage %}
+<section>
+  {{ head(3, sections.telemetry.heads['usage']) }}
+  <table class="counts">
+    <thead><tr>
+      <th class="kind">Measure</th>
+      {% for region in usage.regions %}
+      <th>{{ region }}</th>
+      {% endfor %}
+      {% if usage.totals %}
+      <th>Total</th>
+      {% endif %}
+    </tr></thead>
+    <tbody>
+      {% for row in usage.rows %}
+      <tr>
+        <td class="kind">{{ row.label }}</td>
+        {% for cell in row.cells %}
+        <td>{{ cell }}</td>
+        {% endfor %}
+        {% if usage.totals %}
+        <td class="total">{{ row.total }}</td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if usage.note %}
+  <p class="flag">{{ usage.note }}</p>
+  {% endif %}
+</section>
+{% endif %}
 {% for chart in charts %}
 <section class="chart">
   <h3 id="{{ chart.anchor }}"><span class="num">{{ chart.number }}</span> {{ chart.title }}

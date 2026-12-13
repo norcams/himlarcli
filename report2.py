@@ -82,6 +82,12 @@ VOLUME_COLUMNS = [('id', 'left'),
                   ('type', 'left'),
                   ('status', 'left'),
                   ('region', 'left')]
+SNAPSHOT_COLUMNS = [('id', 'left'),
+                    ('name', 'left'),
+                    ('size', 'right'),
+                    ('status', 'left'),
+                    ('volume', 'left'),
+                    ('region', 'left')]
 IMAGE_COLUMNS = [('id', 'left'),
                  ('name', 'left'),
                  ('created', 'left'),
@@ -109,7 +115,8 @@ QUOTA_FIELDS = (('instances', 'Instances', 1),
                 ('ram', 'Memory (GiB)', 1024),
                 ('gigabytes', 'Storage (GiB)', 1),
                 ('gigabytes_mass-storage-ssd', 'SSD storage (GiB)', 1),
-                ('volumes', 'Volumes', 1))
+                ('volumes', 'Volumes', 1),
+                ('snapshots', 'Snapshots', 1))
 
 # Quotas that belong to a volume type, as quota key -> type name.
 # Cinder reports one of these for every project whether or not it may
@@ -154,10 +161,13 @@ TELEMETRY_BUCKETS = 120
 # counted against cores and ram, and a volume attached to nothing
 # against gigabytes. Worth reporting, since both are paid for in quota
 # and neither shows up as use anywhere else in the report.
-DORMANT_INSTANCE_STATES = ('SHUTOFF', 'SUSPENDED', 'PAUSED', 'SHELVED',
-                           'SHELVED_OFFLOADED')
-DORMANT_VOLUME_STATES = ('available',)
-DORMANT_STATES = frozenset(DORMANT_INSTANCE_STATES + DORMANT_VOLUME_STATES)
+# Held against the kind the resource is, since the same word means
+# different things of different kinds: a volume that is 'available' is
+# attached to nothing, where a snapshot that is 'available' is simply
+# a snapshot that was taken.
+DORMANT_STATES = {'instances': ('SHUTOFF', 'SUSPENDED', 'PAUSED', 'SHELVED',
+                                'SHELVED_OFFLOADED'),
+                  'volumes': ('available',)}
 
 # What each kind of dormant resource is said to be, and what it holds
 # while it is, as key -> (state, what it holds).
@@ -168,6 +178,15 @@ DORMANT_NOTES = (('instances', 'not running', 'vCPU and memory quota'),
 # given, over the whole period, is reported as idle. Two percent of a
 # vcpu is a machine running an idle operating system and nothing else.
 TELEMETRY_IDLE_RATIO = 0.02
+
+# The resource hours the report shows, in the printed order, as
+# (key, label). An hour here is an hour the project held the resource,
+# whether or not it did anything with it, which is what nova counts
+# and what the charts above cannot say.
+USAGE_ROWS = (('hours', 'Instance hours'),
+              ('vcpu_hours', 'vCPU hours'),
+              ('memory_gib_hours', 'Memory GiB hours'),
+              ('disk_gib_hours', 'Disk GiB hours'))
 
 # How full a quota has to be for the report to say so in words rather
 # than leave the reader to notice the percentage.
@@ -334,6 +353,7 @@ PDF_SECTIONS = (('info', 'Key information'),
 # looks for, and the rest are read against it.
 PDF_RESOURCE_ROWS = (('instances', 'Instances'),
                      ('volumes', 'Volumes'),
+                     ('snapshots', 'Snapshots'),
                      ('images', 'Images'),
                      ('zones', 'DNS zones'))
 PDF_GLOBAL_RESOURCES = ('zones',)
@@ -360,7 +380,7 @@ CEILING_COLOUR = '#e8a33d'
 # boundaries, which is what a name, an owner or an image wants. 'id'
 # may break anywhere, since a uuid offers nowhere to break; the rest
 # are short values that read wrong when split over two lines.
-PDF_COLUMN_CLASS = {'id': 'id',
+PDF_COLUMN_CLASS = {'id': 'id', 'volume': 'id',
                     'size': 'nowrap', 'status': 'nowrap',
                     'region': 'nowrap', 'flavor': 'nowrap',
                     'type': 'nowrap', 'created': 'nowrap',
@@ -482,6 +502,17 @@ def list_volumes(region, project, detailed=False):
     return cinder_client(region).get_volumes(
         detailed=detailed, search_opts={'project_id': project.id})
 
+def list_snapshots(region, project, detailed=False):
+    """
+    The volume snapshots of a project in one region. An empty list
+    where cinder could not be asked, which it logs: a snapshot count
+    that cannot be had is better left out of the report than reported
+    as a failure of the whole of it.
+    """
+    logger.debug(f'=> list snapshots in region {region}')
+    return cinder_client(region).get_snapshots(
+        detailed=detailed, search_opts={'project_id': project.id}) or []
+
 def list_images(region, project):
     """
     The private images owned by a project in one region. Public and
@@ -495,6 +526,24 @@ def list_instances(region, project):
     """The instances of a project in one region."""
     logger.debug(f'=> list instances in region {region}')
     return project_instances(region, project.id)
+
+def list_usage(region, project, period):
+    """
+    What the project was given in one region over the period, in
+    resource hours, as nova counted it.
+
+    The timestamps go without their timezone: novaclient sends them as
+    they are and nova reads them as utc, so an offset on them is at
+    best redundant. Nova answers with a page of the instances that ran
+    in the period, a thousand of them by default, and the totals are
+    of that page; a project of that size would have to ask nova
+    directly.
+    """
+    start, end = period
+    logger.debug(f'=> get usage in region {region}')
+    return nova_client(region).get_usage(project.id,
+                                         start.replace(tzinfo=None),
+                                         end.replace(tzinfo=None))
 
 def list_compute_quota(region, project):
     """The nova quota of a project in one region, with its use."""
@@ -553,6 +602,7 @@ def collect_project(project, groups):
     if options.verbose:
         report['zones'] = collect_zones(project)
         report['volumes'] = collect_volumes(project)
+        report['snapshots'] = collect_snapshots(project)
         report['images'] = collect_images(project)
         report['instances'] = collect_instances(project)
         report['dormant'] = dormant_tally(
@@ -616,6 +666,7 @@ def collect_users(project):
 # key -> listing function. Used to issue one job per kind and region,
 # and to put the answers back where they belong.
 COUNTED = (('volumes', list_volumes),
+           ('snapshots', list_snapshots),
            ('images', list_images),
            ('instances', list_instances))
 
@@ -655,12 +706,11 @@ def dormant_tally(instance_states, volume_states):
     Taken from the states alone, so that the counting pass and the
     full listings answer from the same rule.
     """
-    return {'instances': {'dormant': sum(1 for state in instance_states
-                                         if state in DORMANT_INSTANCE_STATES),
-                          'total': len(instance_states)},
-            'volumes': {'dormant': sum(1 for state in volume_states
-                                       if state in DORMANT_VOLUME_STATES),
-                        'total': len(volume_states)}}
+    return {kind: {'dormant': sum(1 for state in states
+                                  if state in DORMANT_STATES[kind]),
+                   'total': len(states)}
+            for kind, states in (('instances', instance_states),
+                                 ('volumes', volume_states))}
 
 def dormant_notes(dormant):
     """
@@ -760,6 +810,20 @@ def collect_volumes(project):
                             'status': volume.status,
                             'region': region})
     return volumes
+
+def collect_snapshots(project):
+    """The volume snapshots of the project, in every selected region."""
+    snapshots = []
+    for region, found in per_region(cinder_client, list_snapshots,
+                                    project, True):
+        for snapshot in found:
+            snapshots.append({'id': snapshot.id,
+                              'name': snapshot.name or '(none)',
+                              'size': f'{snapshot.size} GiB',
+                              'status': snapshot.status,
+                              'volume': snapshot.volume_id,
+                              'region': region})
+    return snapshots
 
 def collect_images(project):
     """
@@ -945,6 +1009,10 @@ def collect_telemetry(project, period, groups):
                          for region, instance in sorted(
                              instances, key=lambda found: (found[1].name,
                                                            found[0]))]}
+    # Before the early return: a project that runs nothing now may
+    # still have run something during the period, and that is the one
+    # thing only nova can tell the report.
+    telemetry['usage'] = collect_usage(project, period)
     if not instances:
         return telemetry
     keys = [key for group in groups for key in GROUP_SERIES[group]]
@@ -952,6 +1020,76 @@ def collect_telemetry(project, period, groups):
     for key in keys:
         telemetry[key] = collect_series(period, key, fetched[key])
     return telemetry
+
+def collect_usage(project, period):
+    """
+    The resource hours the project was given over the period, per
+    region, and the instances they were spread over.
+
+    Counted by nova rather than measured by gnocchi: an hour is an
+    hour the project held the vcpus and the memory, used or idle, and
+    it counts instances that have since been deleted, which nothing
+    else in the report can see.
+    """
+    return {region: usage_amounts(found)
+            for region, found in per_region(nova_client, list_usage,
+                                            project, period)}
+
+def usage_amounts(usage):
+    """
+    One region's usage, in the units the report names. Nova counts
+    memory in MiB, and reports an instance that was deleted during the
+    period with the hour it ended at.
+    """
+    servers = getattr(usage, 'server_usages', None) or []
+    return {'hours': getattr(usage, 'total_hours', 0.0) or 0.0,
+            'vcpu_hours': getattr(usage, 'total_vcpus_usage', 0.0) or 0.0,
+            'memory_gib_hours': (getattr(usage, 'total_memory_mb_usage', 0.0)
+                                 or 0.0) / 1024,
+            'disk_gib_hours': (getattr(usage, 'total_local_gb_usage', 0.0)
+                               or 0.0),
+            'instances': len(servers),
+            'deleted': sum(1 for server in servers
+                           if server.get('ended_at'))}
+
+def usage_grid(usage):
+    """
+    The resource hours as a grid: a measure to a row, a region to a
+    column, with a total where there is more than one region.
+
+    Shared by the terminal and the pdf, so that neither can come to
+    add them up differently. Nothing at all where no instance of the
+    project ran in the period: a table of zeros says less than the
+    line of text that replaces it.
+    """
+    used = sorted(usage)
+    if not used or not any(found['hours'] for found in usage.values()):
+        return None
+    rows = []
+    for key, label in USAGE_ROWS:
+        values = [usage[region][key] for region in used]
+        rows.append({'label': label,
+                     'cells': [f'{value:,.0f}' for value in values],
+                     'total': f'{sum(values):,.0f}'})
+    return {'regions': used, 'rows': rows, 'totals': len(used) > 1,
+            'note': usage_note(usage)}
+
+def usage_note(usage):
+    """
+    How many instances the hours were spread over, and how many of
+    them are gone: an instance deleted during the period is counted
+    here and nowhere else in the report.
+    """
+    ran = sum(found['instances'] for found in usage.values())
+    deleted = sum(found['deleted'] for found in usage.values())
+    if not ran:
+        return ''
+    note = (f"{ran} {'instance' if ran == 1 else 'instances'} "
+            f"ran in the period")
+    if deleted:
+        note += (f", {deleted} of which "
+                 f"{'has' if deleted == 1 else 'have'} since been deleted")
+    return note
 
 def fetch_all_series(project, instances, period, keys):
     """
@@ -1181,10 +1319,11 @@ def output_project(report):
         output_quotas(report['quotas'])
     for key, title, columns in (('zones', 'Zones', ZONE_COLUMNS),
                                 ('volumes', 'Volumes', VOLUME_COLUMNS),
+                                ('snapshots', 'Snapshots', SNAPSHOT_COLUMNS),
                                 ('images', 'Images', IMAGE_COLUMNS),
                                 ('instances', 'Instances', INSTANCE_COLUMNS)):
         if key in report:
-            output_resources(title, columns, report[key])
+            output_resources(key, title, columns, report[key])
     if 'telemetry' in report:
         output_telemetry(report['telemetry'])
     console.print()
@@ -1237,7 +1376,7 @@ def output_metadata(report):
             table.add_row(Text(f'{label}:', style='bold red'),
                           Text('\n'.join(report['users'][role])))
 
-    for key in ('zones', 'volumes', 'images', 'instances'):
+    for key in ('zones', 'volumes', 'snapshots', 'images', 'instances'):
         if key not in report.get('counts', {}):
             continue
         table.add_row(Text(f'{key.capitalize()}:', style='yellow'),
@@ -1313,7 +1452,7 @@ def quota_warning(fraction):
         return 'nearly full', 'warn'
     return '', ''
 
-def output_resources(title, columns, rows):
+def output_resources(kind, title, columns, rows):
     """
     Print one resource type as a table. An empty resource list prints
     nothing at all, the way report.py does, so that a project with no
@@ -1331,28 +1470,35 @@ def output_resources(title, columns, rows):
     for key, justify in columns:
         table.add_column(key.upper(), justify=justify, overflow='fold')
     for row in rows:
-        table.add_row(*[Text(str(row[key]), style=cell_style(key, row[key]))
+        table.add_row(*[Text(str(row[key]),
+                             style=cell_style(kind, key, row[key]))
                         for key, _justify in columns])
     console.print()
     console.print(table)
 
-def cell_style(name, value):
+def cell_style(kind, name, value):
     """
     The style one cell of a listing is printed in. A resource holding
     quota while doing nothing is marked, since in a long listing it is
     the one thing worth acting on.
     """
-    if name == 'status' and value in DORMANT_STATES:
+    if name == 'status' and value in DORMANT_STATES.get(kind, ()):
         return TONE_STYLES['warn']
     return None
 
 def output_telemetry(telemetry):
-    """Print the telemetry period, then one chart per metric."""
+    """
+    Print the telemetry period, the resource hours over it, then one
+    chart per metric.
+    """
     console.print()
     header = Text('Telemetry  ', style='bold')
     header.append(f"{telemetry['start']} to {telemetry['end']} UTC, "
                   f"{telemetry['instances']} instance(s)", style='dim')
     console.print(header)
+    # Before the instances are counted: a project that runs nothing
+    # now may have run something during the period.
+    output_usage(telemetry.get('usage') or {})
     if not telemetry['instances']:
         console.print(Text('  the project runs no instances', style='dim'))
         return
@@ -1411,7 +1557,7 @@ def instance_columns(telemetry):
     """
     columns = []
     for group, title, series in TELEMETRY_CHARTS:
-        if group not in telemetry['groups']:
+        if group not in (telemetry.get('groups') or []):
             continue
         scale = chart_scale(telemetry, series)
         columns.append((title, series, scale,
@@ -1478,6 +1624,36 @@ def join_names(names):
     if len(names) < 3:
         return ' and '.join(names)
     return f"{', '.join(names[:-1])} and {names[-1]}"
+
+def output_usage(usage):
+    """
+    Print the resource hours as a table, a measure to a row and a
+    region to a column.
+    """
+    grid = usage_grid(usage)
+    if not grid:
+        return
+    table = Table(box=box.SIMPLE_HEAD,
+                  title='Resource hours',
+                  title_justify='left',
+                  title_style='bold',
+                  header_style='bold magenta',
+                  pad_edge=False,
+                  show_edge=False)
+    table.add_column('MEASURE', justify='left')
+    for region in grid['regions']:
+        table.add_column(region.upper(), justify='right')
+    if grid['totals']:
+        table.add_column('TOTAL', justify='right')
+    for row in grid['rows']:
+        cells = [Text(row['label'])] + [Text(cell) for cell in row['cells']]
+        if grid['totals']:
+            cells.append(Text(row['total'], style='bold'))
+        table.add_row(*cells)
+    console.print()
+    console.print(table)
+    if grid['note']:
+        console.print(Text(f"  {grid['note']}", style='dim'))
 
 def output_chart(title, telemetry, key, style, scale):
     """
@@ -2013,24 +2189,7 @@ def output_pdf(report, path):
                       autoescape=select_autoescape(['html', 'j2']),
                       trim_blocks=True, lstrip_blocks=True)
     template = env.get_template(PDF_TEMPLATE)
-    resources = pdf_resources(report)
-    instances = pdf_instances(report.get('telemetry') or {})
-    quotas = pdf_quotas(report.get('quotas') or {})
-    charts = pdf_charts(report.get('telemetry') or {})
-    tables = pdf_tables(report)
-    html = template.render(
-        metadata=report['metadata'],
-        facts=pdf_facts(report['metadata']),
-        fields=pdf_fields(report['metadata']),
-        users=pdf_users(report),
-        resources=resources,
-        quotas=quotas,
-        tables=tables,
-        telemetry=report.get('telemetry'),
-        charts=charts,
-        instances=instances,
-        sections=pdf_outline(resources, quotas, charts, tables, instances),
-        generated=fmt_time(datetime.now(timezone.utc)))
+    html = template.render(**pdf_view(report))
     # base_url lets the template reach a logo or a stylesheet by a path
     # relative to the repo, and weasyprint refuses to guess one.
     try:
@@ -2039,7 +2198,39 @@ def output_pdf(report, path):
         himutils.fatal(f'could not write {path}: {exc}')
     console.print(f'wrote {path}')
 
-def pdf_outline(resources, quotas, charts, tables, instances):
+def pdf_view(report):
+    """
+    Everything the template places, named as it names it.
+
+    Built here rather than in the template so that every figure
+    reaches jinja as a string and every heading with its number: no
+    arithmetic happens in the layout, and the pdf cannot come to
+    disagree with the terminal about what it is reporting.
+    """
+    telemetry = report.get('telemetry') or {}
+    resources = pdf_resources(report)
+    instances = pdf_instances(telemetry)
+    usage = usage_grid(telemetry.get('usage') or {})
+    quotas = pdf_quotas(report.get('quotas') or {})
+    charts = pdf_charts(telemetry)
+    tables = pdf_tables(report)
+    return {'metadata': report['metadata'],
+            'facts': pdf_facts(report['metadata']),
+            'fields': pdf_fields(report['metadata']),
+            'users': pdf_users(report),
+            'resources': resources,
+            'quotas': quotas,
+            'tables': tables,
+            'telemetry': report.get('telemetry'),
+            'charts': charts,
+            'instances': instances,
+            'usage': usage,
+            'sections': pdf_outline(resources, quotas, charts, tables,
+                                    {'usage': usage,
+                                     'per-instance': instances}),
+            'generated': fmt_time(datetime.now(timezone.utc))}
+
+def pdf_outline(resources, quotas, charts, tables, telemetry):
     """
     Number the sections of the pdf and give every heading an anchor.
 
@@ -2058,10 +2249,12 @@ def pdf_outline(resources, quotas, charts, tables, instances):
     holds = {'info': [('project', 'Project')]
                      + ([('resources', 'Resources')] if resources else [])
                      + ([('quotas', 'Quotas')] if quotas else []),
-             'telemetry': [(chart['group'], chart['title'])
-                           for chart in charts]
+             'telemetry': ([('usage', 'Resource hours')]
+                           if telemetry['usage'] else [])
+                          + [(chart['group'], chart['title'])
+                             for chart in charts]
                           + ([('per-instance', 'Per instance')]
-                             if instances else []),
+                             if telemetry['per-instance'] else []),
              'lists': [(table['key'], table['title'])
                        for table in tables]}
     # Keyed by the section and the subsection each belongs to: a chart
@@ -2283,6 +2476,7 @@ def pdf_tables(report):
     tables = []
     for title, key, columns in (('DNS zones', 'zones', ZONE_COLUMNS),
                                 ('Volumes', 'volumes', VOLUME_COLUMNS),
+                                ('Snapshots', 'snapshots', SNAPSHOT_COLUMNS),
                                 ('Images', 'images', IMAGE_COLUMNS),
                                 ('Instances', 'instances', INSTANCE_COLUMNS)):
         rows = report.get(key)
@@ -2293,23 +2487,23 @@ def pdf_tables(report):
             'title': title,
             'wide': len(columns) >= PDF_WIDE_COLUMNS,
             'columns': [{'label': name.capitalize(),
-                         'class': pdf_cell_class(name, justify)}
+                         'class': pdf_cell_class(key, name, justify)}
                         for name, justify in columns],
             'rows': [[{'value': row.get(name, ''),
-                       'class': pdf_cell_class(name, justify,
+                       'class': pdf_cell_class(key, name, justify,
                                                row.get(name))}
                       for name, justify in columns]
                      for row in rows]})
     return tables
 
-def pdf_cell_class(name, justify, value=None):
+def pdf_cell_class(kind, name, justify, value=None):
     """
     The classes one cell of a listing carries: how it is set, and
     whether it holds quota while doing nothing, which is marked the
     way the terminal marks it.
     """
     parts = [justify, PDF_COLUMN_CLASS.get(name, '')]
-    if name == 'status' and value in DORMANT_STATES:
+    if name == 'status' and value in DORMANT_STATES.get(kind, ()):
         parts.append('warn')
     return ' '.join(part for part in parts if part)
 

@@ -33,6 +33,21 @@ class Cinder(Client):
         volumes = self.__get_volumes(detailed=detailed, search_opts=search_opts)
         return volumes
 
+    def get_snapshots(self, detailed=False, search_opts=None):
+        """ Return all or project volume snapshots
+            version: 2026-12 """
+        if not search_opts:
+            search_opts = dict(all_tenants=1)
+        elif 'all_tenants' not in search_opts:
+            search_opts['all_tenants'] = 1
+        try:
+            snapshots = self.client.volume_snapshots.list(detailed=detailed,
+                                                          search_opts=search_opts)
+        except exceptions.ClientException as e:
+            self.log_error('Cinder: {}'.format(e))
+            return None
+        return snapshots
+
     def get_volume_types(self):
         return self.client.volume_types.list()
 
