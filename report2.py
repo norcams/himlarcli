@@ -149,6 +149,34 @@ TELEMETRY_BUCKETS = 120
 # The months --month takes, in order. A value is matched on its first
 # three letters, which is enough to tell every month from every other,
 # so that 'sep', 'september' and 'September' all name the same month.
+# The states a resource can be in where it holds its quota without
+# doing anything with it: an instance that is not running is still
+# counted against cores and ram, and a volume attached to nothing
+# against gigabytes. Worth reporting, since both are paid for in quota
+# and neither shows up as use anywhere else in the report.
+DORMANT_INSTANCE_STATES = ('SHUTOFF', 'SUSPENDED', 'PAUSED', 'SHELVED',
+                           'SHELVED_OFFLOADED')
+DORMANT_VOLUME_STATES = ('available',)
+DORMANT_STATES = frozenset(DORMANT_INSTANCE_STATES + DORMANT_VOLUME_STATES)
+
+# What each kind of dormant resource is said to be, and what it holds
+# while it is, as key -> (state, what it holds).
+DORMANT_NOTES = (('instances', 'not running', 'vCPU and memory quota'),
+                 ('volumes', 'attached to nothing', 'storage quota'))
+
+# An instance that averaged less than this much of the vcpus it was
+# given, over the whole period, is reported as idle. Two percent of a
+# vcpu is a machine running an idle operating system and nothing else.
+TELEMETRY_IDLE_RATIO = 0.02
+
+# How full a quota has to be for the report to say so in words rather
+# than leave the reader to notice the percentage.
+QUOTA_NEARLY_FULL = 0.9
+
+# Stands in for a figure where nothing was measured. Not a zero: a
+# zero is a measurement, and this is the absence of one.
+NO_FIGURE = '\u2013'
+
 MONTH_NAMES = ('january', 'february', 'march', 'april', 'may', 'june',
                'july', 'august', 'september', 'october', 'november',
                'december')
@@ -263,6 +291,10 @@ CHART_BLOCKS = ' ▁▂▃▄▅▆▇█'
 CHART_CEILING = '┄'
 CEILING_STYLE = 'yellow'
 
+# How the terminal says what the pdf says with a css class of the same
+# name: a figure worth a second look, and one worth acting on.
+TONE_STYLES = {'warn': 'yellow', 'alarm': 'bold red'}
+
 # Glyphs for a chart of two series. A cell is filled whole, or by half
 # from the side the axis is on. Not the eighth-height blocks a single
 # series is drawn with: those only fill upward from the bottom of a
@@ -346,6 +378,9 @@ PDF_WIDE_COLUMNS = 7
 PIE_SIZE = 100
 PIE_RADIUS = 46
 PIE_USED_COLOUR = '#1864ab'
+# A pie of a quota that is running out is filled in the colour of its
+# warning, so that the page shows where to look before it is read.
+PIE_TONE_COLOURS = {'warn': '#b26a00', 'alarm': '#b02a37'}
 PIE_FREE_COLOUR = '#dde3ea'
 PIE_EDGE_COLOUR = '#b9c2cc'
 
@@ -520,8 +555,11 @@ def collect_project(project, groups):
         report['volumes'] = collect_volumes(project)
         report['images'] = collect_images(project)
         report['instances'] = collect_instances(project)
+        report['dormant'] = dormant_tally(
+            [row['status'] for row in report['instances']],
+            [row['status'] for row in report['volumes']])
     else:
-        report['counts'] = collect_counts(project)
+        report['counts'], report['dormant'] = collect_counts(project)
     if groups:
         report['telemetry'] = collect_telemetry(project, telemetry_period(),
                                                 groups)
@@ -598,12 +636,50 @@ def collect_counts(project):
              for region in used for _key, lister in COUNTED]
     results = iter(in_parallel(jobs))
     counts = {'zones': len(next(results))}
+    states = {key: [] for key, _lister in COUNTED}
     for key, _lister in COUNTED:
         counts[key] = {}
     for region in used:
         for key, _lister in COUNTED:
-            counts[key][region] = len(next(results))
-    return counts
+            found = next(results)
+            counts[key][region] = len(found)
+            states[key] += [getattr(item, 'status', '') for item in found]
+    return counts, dormant_tally(states['instances'], states['volumes'])
+
+def dormant_tally(instance_states, volume_states):
+    """
+    How much of what the project holds is doing nothing: instances
+    that are not running and volumes attached to nothing, each counted
+    against the whole of its kind.
+
+    Taken from the states alone, so that the counting pass and the
+    full listings answer from the same rule.
+    """
+    return {'instances': {'dormant': sum(1 for state in instance_states
+                                         if state in DORMANT_INSTANCE_STATES),
+                          'total': len(instance_states)},
+            'volumes': {'dormant': sum(1 for state in volume_states
+                                       if state in DORMANT_VOLUME_STATES),
+                        'total': len(volume_states)}}
+
+def dormant_notes(dormant):
+    """
+    What the project is holding quota for without using it, in words.
+    A kind it has none of is passed over in silence rather than
+    reported as none.
+    """
+    notes = []
+    for key, state, held in DORMANT_NOTES:
+        found = dormant.get(key) or {}
+        idle, total = found.get('dormant', 0), found.get('total', 0)
+        if not idle:
+            continue
+        noun = key if total != 1 else key[:-1]
+        notes.append(f'{idle} of {total} {noun} '
+                     f"{'is' if idle == 1 else 'are'} {state}, and "
+                     f"{'holds' if idle == 1 else 'hold'} {held} "
+                     'all the same')
+    return notes
 
 # The quota listings one region needs. Nova and cinder answer
 # independently, so each is a job of its own.
@@ -857,7 +933,18 @@ def collect_telemetry(project, period, groups):
         'allocated_vcpus': sum(int(instance.flavor.get('vcpus') or 0)
                                for _region, instance in instances),
         'allocated_memory_mib': sum(int(instance.flavor.get('ram') or 0)
-                                    for _region, instance in instances)}
+                                    for _region, instance in instances),
+        # By name, so that the table reads in an order the reader
+        # chose; by region after it, since one name can be used in
+        # more than one region.
+        'per_instance': [{'id': instance.id,
+                          'name': instance.name,
+                          'region': region,
+                          'vcpus': int(instance.flavor.get('vcpus') or 0),
+                          'memory_mib': int(instance.flavor.get('ram') or 0)}
+                         for region, instance in sorted(
+                             instances, key=lambda found: (found[1].name,
+                                                           found[0]))]}
     if not instances:
         return telemetry
     keys = [key for group in groups for key in GROUP_SERIES[group]]
@@ -906,27 +993,47 @@ def collect_series(period, key, fetched):
     """
     _resource_type, metric, aggregation, unit, convert = SERIES[key]
     series = []
-    owners = set()
-    collected = 0
+    by_instance = {}
     for instance_id, rows in fetched:
-        collected += 1
         interval, points = pick_granularity(rows)
         if not points:
             continue
-        owners.add(instance_id)
-        series.append(bucket_series(
+        bucketed = bucket_series(
             [(timestamp, convert(value, interval))
-             for timestamp, value in points], period))
+             for timestamp, value in points], period)
+        series.append(bucketed)
+        # An instance can have several of a resource - a disk, an
+        # interface - and what it used is all of them together.
+        by_instance.setdefault(instance_id, []).append(bucketed)
     # 'collected' counts the resources gnocchi answered for, which for
     # a disk or an interface is more than one per instance;
     # 'reporting' counts instances either way, so the charts read
-    # alike. A resource gnocchi left out entirely counts as neither.
-    label = f'{metric} {aggregation}' if aggregation != 'mean' else metric
-    return {'metric': label,
+    # alike. A resource gnocchi left out entirely counts as neither,
+    # which is why one is taken before the measures are looked at and
+    # the other after.
+    return {'metric': (f'{metric} {aggregation}' if aggregation != 'mean'
+                       else metric),
             'unit': unit,
-            'collected': collected,
-            'reporting': len(owners),
-            'values': sum_series(series)}
+            'collected': len(fetched),
+            'reporting': len(by_instance),
+            # Summed over every resource that answered, in the order
+            # they answered in, and not out of the per instance sums:
+            # the total is what the charts are drawn from and must not
+            # shift by a rounding step for being added up differently.
+            'values': sum_series(series),
+            'instances': {instance_id: series_figures(sum_series(found))
+                          for instance_id, found in by_instance.items()}}
+
+def series_figures(values):
+    """
+    The average and the peak of one series, over the buckets that have
+    a measure in them. A bucket with no measure is left out rather
+    than counted as a zero, the way the chart summaries read it.
+    """
+    found = [value for value in values if value is not None]
+    if not found:
+        return None
+    return {'average': sum(found) / len(found), 'peak': max(found)}
 
 def instances_by_region(instances):
     """The ids of the project's instances, grouped by region."""
@@ -1137,6 +1244,8 @@ def output_metadata(report):
                       Text(format_count(report['counts'][key])))
 
     console.print(table)
+    for note in dormant_notes(report.get('dormant') or {}):
+        console.print(Text(f'  {note}', style=TONE_STYLES['warn']))
 
 def output_quotas(quotas):
     """
@@ -1168,7 +1277,8 @@ def output_quotas(quotas):
 
 def quota_bar(fraction):
     """
-    A quota as a bar of block glyphs with the percentage beside it.
+    A quota as a bar of block glyphs with the percentage beside it,
+    and a word for a quota that is running out.
 
     An unlimited quota gets no bar: there is nothing for the use to be
     a proportion of, and the column beside it already says so.
@@ -1179,7 +1289,29 @@ def quota_bar(fraction):
     drawn = Text(QUOTA_BAR_USED * filled, style='blue')
     drawn.append(QUOTA_BAR_FREE * (QUOTA_BAR_WIDTH - filled), style='dim')
     drawn.append(f'  {fraction * 100:.0f}%')
+    warning, tone = quota_warning(fraction)
+    if warning:
+        drawn.append(f'  {warning}', style=TONE_STYLES[tone])
     return drawn
+
+def quota_warning(fraction):
+    """
+    What to say about a quota that is running out, and how to say it.
+
+    A bar that is full and a bar that is overfull are drawn alike,
+    since neither can be drawn past the end, so the difference is put
+    in words. Over the limit is what a project looks like once its
+    quota has been lowered under what it already holds.
+    """
+    if fraction is None:
+        return '', ''
+    if fraction > 1:
+        return 'over limit', 'alarm'
+    if fraction >= 1:
+        return 'at limit', 'alarm'
+    if fraction >= QUOTA_NEARLY_FULL:
+        return 'nearly full', 'warn'
+    return '', ''
 
 def output_resources(title, columns, rows):
     """
@@ -1199,9 +1331,20 @@ def output_resources(title, columns, rows):
     for key, justify in columns:
         table.add_column(key.upper(), justify=justify, overflow='fold')
     for row in rows:
-        table.add_row(*[Text(str(row[key])) for key, _justify in columns])
+        table.add_row(*[Text(str(row[key]), style=cell_style(key, row[key]))
+                        for key, _justify in columns])
     console.print()
     console.print(table)
+
+def cell_style(name, value):
+    """
+    The style one cell of a listing is printed in. A resource holding
+    quota while doing nothing is marked, since in a long listing it is
+    the one thing worth acting on.
+    """
+    if name == 'status' and value in DORMANT_STATES:
+        return TONE_STYLES['warn']
+    return None
 
 def output_telemetry(telemetry):
     """Print the telemetry period, then one chart per metric."""
@@ -1222,6 +1365,119 @@ def output_telemetry(telemetry):
             continue
         _label, key, style = series[0]
         output_chart(title, telemetry, key, style, scale)
+    output_instances(telemetry)
+
+def output_instances(telemetry):
+    """
+    Print what each instance used over the period, averaged, so that
+    an instance doing nothing can be told from one doing the work.
+    The project totals above say how much was used; this says by what.
+    """
+    rows = telemetry.get('per_instance') or []
+    columns = instance_columns(telemetry)
+    if not rows or not columns:
+        return
+    table = Table(box=box.SIMPLE_HEAD,
+                  title='Per instance, averaged over the period',
+                  title_justify='left',
+                  title_style='bold',
+                  caption=instance_caption(columns),
+                  caption_justify='left',
+                  header_style='bold magenta',
+                  pad_edge=False,
+                  show_edge=False)
+    table.add_column('INSTANCE', justify='left')
+    table.add_column('REGION', justify='left')
+    for title, _series, _scale, unit in columns:
+        table.add_column(f'{title.upper()}{unit}', justify='right')
+    for row in rows:
+        cells = [Text(row['name']), Text(row['region'])]
+        for _title, series, scale, _unit in columns:
+            cells.append(Text(instance_figure(telemetry, row, series, scale)))
+        table.add_row(*cells)
+    console.print()
+    console.print(table)
+    note = idle_note(telemetry)
+    if note:
+        console.print(Text(f'  {note}', style=TONE_STYLES['warn']))
+
+def instance_columns(telemetry):
+    """
+    The chart groups the per instance table has a column for, as
+    (title, series, scale, heading).
+
+    Each is read in the unit its chart is drawn in, so that a figure
+    here and the chart above it can be held against one another.
+    """
+    columns = []
+    for group, title, series in TELEMETRY_CHARTS:
+        if group not in telemetry['groups']:
+            continue
+        scale = chart_scale(telemetry, series)
+        columns.append((title, series, scale,
+                        f" ({scale['unit']})" if scale['unit'] else ''))
+    return columns
+
+def instance_caption(columns):
+    """
+    Say which way round a column of two series is read, for the
+    columns that hold two.
+    """
+    paired = [f"{title.lower()} as "
+              f"{' / '.join(label for label, _k, _s in series)}"
+              for title, series, _scale, _unit in columns if len(series) > 1]
+    return ', '.join(paired)
+
+def instance_figure(telemetry, row, series, scale):
+    """
+    One instance's average for one chart, in the chart's own unit. A
+    chart of two series gives both, in the order it draws them.
+    """
+    figures = []
+    for _label, key, _style in series:
+        found = ((telemetry.get(key) or {}).get('instances')
+                 or {}).get(row['id'])
+        figures.append(NO_FIGURE if not found
+                       else format_value(found['average'] / scale['divisor']))
+    return ' / '.join(figures)
+
+def idle_note(telemetry):
+    """
+    The instances that did next to nothing with the vcpus they hold,
+    named, or nothing at all when none of them was idle.
+
+    Only an instance that reported cpu measures can be called idle:
+    one that reported none was not measured to be doing nothing, and
+    is reported as not running instead if that is what it is.
+    """
+    found = (telemetry.get('cpu') or {}).get('instances') or {}
+    rows = telemetry.get('per_instance') or []
+    idle = [instance_label(row, rows) for row in rows
+            if row['vcpus'] and found.get(row['id'])
+            and found[row['id']]['average'] / row['vcpus']
+            < TELEMETRY_IDLE_RATIO]
+    if not idle:
+        return ''
+    return (f'{join_names(idle)} averaged under '
+            f'{TELEMETRY_IDLE_RATIO * 100:.0f}% of the vcpus '
+            f"{'it holds' if len(idle) == 1 else 'they hold'}")
+
+def instance_label(row, rows):
+    """
+    How to name one instance where it has to stand on its own, away
+    from the region column of a table. A name that is used in more
+    than one region is qualified by the region, since nothing stops
+    two regions each holding a 'web01'.
+    """
+    if sum(1 for other in rows if other['name'] == row['name']) > 1:
+        return f"{row['name']} ({row['region']})"
+    return row['name']
+
+def join_names(names):
+    """Join names into a phrase: 'a', 'a and b', or 'a, b and c'."""
+    if len(names) < 3:
+        return ' and '.join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
 
 def output_chart(title, telemetry, key, style, scale):
     """
@@ -1758,6 +2014,7 @@ def output_pdf(report, path):
                       trim_blocks=True, lstrip_blocks=True)
     template = env.get_template(PDF_TEMPLATE)
     resources = pdf_resources(report)
+    instances = pdf_instances(report.get('telemetry') or {})
     quotas = pdf_quotas(report.get('quotas') or {})
     charts = pdf_charts(report.get('telemetry') or {})
     tables = pdf_tables(report)
@@ -1771,7 +2028,8 @@ def output_pdf(report, path):
         tables=tables,
         telemetry=report.get('telemetry'),
         charts=charts,
-        sections=pdf_outline(resources, quotas, charts, tables),
+        instances=instances,
+        sections=pdf_outline(resources, quotas, charts, tables, instances),
         generated=fmt_time(datetime.now(timezone.utc)))
     # base_url lets the template reach a logo or a stylesheet by a path
     # relative to the repo, and weasyprint refuses to guess one.
@@ -1781,7 +2039,7 @@ def output_pdf(report, path):
         himutils.fatal(f'could not write {path}: {exc}')
     console.print(f'wrote {path}')
 
-def pdf_outline(resources, quotas, charts, tables):
+def pdf_outline(resources, quotas, charts, tables, instances):
     """
     Number the sections of the pdf and give every heading an anchor.
 
@@ -1801,13 +2059,15 @@ def pdf_outline(resources, quotas, charts, tables):
                      + ([('resources', 'Resources')] if resources else [])
                      + ([('quotas', 'Quotas')] if quotas else []),
              'telemetry': [(chart['group'], chart['title'])
-                           for chart in charts],
+                           for chart in charts]
+                          + ([('per-instance', 'Per instance')]
+                             if instances else []),
              'lists': [(table['key'], table['title'])
                        for table in tables]}
-    # Keyed by the subsection each belongs to, which is the only name
-    # the outline knows them by.
-    carriers = {chart['group']: chart for chart in charts}
-    carriers.update({table['key']: table for table in tables})
+    # Keyed by the section and the subsection each belongs to: a chart
+    # and a table can go by the same name, as 'instances' does.
+    carriers = {('telemetry', chart['group']): chart for chart in charts}
+    carriers.update({('lists', table['key']): table for table in tables})
     sections = {}
     for key, title in PDF_SECTIONS:
         if not holds[key]:
@@ -1819,9 +2079,10 @@ def pdf_outline(resources, quotas, charts, tables):
                     'title': name,
                     'anchor': f'sec-{key}-{part}'}
             heads[part] = head
-            if part in carriers:
-                carriers[part]['number'] = head['number']
-                carriers[part]['anchor'] = head['anchor']
+            carrier = carriers.get((key, part))
+            if carrier is not None:
+                carrier['number'] = head['number']
+                carrier['anchor'] = head['anchor']
         sections[key] = {'number': str(number),
                          'title': title,
                          'anchor': f'sec-{key}',
@@ -1932,7 +2193,8 @@ def pdf_resources(report):
                          'total': str(sum(tally.values()))})
     if not rows:
         return None
-    return {'regions': used, 'rows': rows, 'totals': totals}
+    return {'regions': used, 'rows': rows, 'totals': totals,
+            'notes': dormant_notes(report.get('dormant') or {})}
 
 def resource_tally(rows, key):
     """Count listed resources, per region unless the kind is global."""
@@ -1965,31 +2227,36 @@ def pdf_quotas(quotas):
                 pies.append(None)
                 continue
             fraction = quota_fraction(quota)
+            warning, tone = quota_warning(fraction)
             pies.append({'label': label,
-                         'svg': pie_svg(fraction),
+                         'svg': pie_svg(fraction, tone),
                          'amount': format_quota(quota, divisor),
                          'percent': ('' if fraction is None
-                                     else f'{fraction * 100:.0f}%')})
+                                     else f'{fraction * 100:.0f}%'),
+                         'warning': warning,
+                         'tone': tone})
         if any(pies):
             blocks.append({'region': region, 'pies': pies})
     return blocks
 
-def pie_svg(fraction):
+def pie_svg(fraction, tone=''):
     """
-    Draw one quota as a pie: the part in use out of the whole quota.
+    Draw one quota as a pie: the part in use out of the whole quota,
+    filled in the colour of its warning where it has one.
 
     An unlimited quota is drawn as an empty circle, since it has no
     whole to fill, and the figure under it says so. Use beyond the
     limit fills the pie, there being no way to draw more than the whole
     of one, so there too the figure carries the real number.
     """
+    used_colour = PIE_TONE_COLOURS.get(tone, PIE_USED_COLOUR)
     centre = PIE_SIZE / 2
     parts = [f'<svg viewBox="0 0 {PIE_SIZE} {PIE_SIZE}" class="pie">',
              f'<circle cx="{centre}" cy="{centre}" r="{PIE_RADIUS}" '
              f'fill="{PIE_FREE_COLOUR}"/>']
     if fraction is not None and fraction >= 1.0:
         parts.append(f'<circle cx="{centre}" cy="{centre}" '
-                     f'r="{PIE_RADIUS}" fill="{PIE_USED_COLOUR}"/>')
+                     f'r="{PIE_RADIUS}" fill="{used_colour}"/>')
     elif fraction:
         # Clockwise from twelve o'clock, as a pie is read.
         angle = 2 * math.pi * fraction
@@ -1999,7 +2266,7 @@ def pie_svg(fraction):
         parts.append(f'<path d="M {centre},{centre} '
                      f'L {centre},{centre - PIE_RADIUS} '
                      f'A {PIE_RADIUS},{PIE_RADIUS} 0 {large},1 '
-                     f'{x:.2f},{y:.2f} Z" fill="{PIE_USED_COLOUR}"/>')
+                     f'{x:.2f},{y:.2f} Z" fill="{used_colour}"/>')
     # The outline goes on top, so that a full pie keeps an edge.
     parts.append(f'<circle cx="{centre}" cy="{centre}" r="{PIE_RADIUS}" '
                  f'fill="none" stroke="{PIE_EDGE_COLOUR}" '
@@ -2026,12 +2293,51 @@ def pdf_tables(report):
             'title': title,
             'wide': len(columns) >= PDF_WIDE_COLUMNS,
             'columns': [{'label': name.capitalize(),
-                         'class': f'{justify} '
-                                  f'{PDF_COLUMN_CLASS.get(name, "")}'.strip()}
+                         'class': pdf_cell_class(name, justify)}
                         for name, justify in columns],
-            'rows': [[row.get(name, '') for name, _j in columns]
+            'rows': [[{'value': row.get(name, ''),
+                       'class': pdf_cell_class(name, justify,
+                                               row.get(name))}
+                      for name, justify in columns]
                      for row in rows]})
     return tables
+
+def pdf_cell_class(name, justify, value=None):
+    """
+    The classes one cell of a listing carries: how it is set, and
+    whether it holds quota while doing nothing, which is marked the
+    way the terminal marks it.
+    """
+    parts = [justify, PDF_COLUMN_CLASS.get(name, '')]
+    if name == 'status' and value in DORMANT_STATES:
+        parts.append('warn')
+    return ' '.join(part for part in parts if part)
+
+def pdf_instances(telemetry):
+    """
+    What each instance used over the period, as a table of averages
+    beside the charts of the project's totals.
+
+    The columns are the charts, in their own units, so that a figure
+    here can be held against the chart above it.
+    """
+    rows = telemetry.get('per_instance') or []
+    columns = instance_columns(telemetry)
+    if not rows or not columns:
+        return None
+    return {
+        'columns': [{'label': 'Instance', 'class': ''},
+                    {'label': 'Region', 'class': 'nowrap'}]
+                   + [{'label': f'{title}{unit}', 'class': 'right nowrap'}
+                      for title, _series, _scale, unit in columns],
+        'rows': [[{'value': row['name'], 'class': ''},
+                  {'value': row['region'], 'class': 'nowrap'}]
+                 + [{'value': instance_figure(telemetry, row, series, scale),
+                     'class': 'right nowrap'}
+                    for _title, series, scale, _unit in columns]
+                 for row in rows],
+        'caption': instance_caption(columns),
+        'note': idle_note(telemetry)}
 
 def pdf_charts(telemetry):
     """

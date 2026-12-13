@@ -121,6 +121,16 @@
   table.rows td.nowrap { white-space: nowrap; }
   table.rows td.id { word-break: break-all; color: #555; }
   table.rows tr { break-inside: avoid; }
+  /* A resource that holds its quota while doing nothing. */
+  table.rows td.warn { color: #b26a00; }
+  /* A table of figures is set to its content rather than stretched
+     across the page: columns an inch apart are read by travelling
+     rather than by looking. */
+  table.rows.compact { width: auto; }
+  /* What a table says about itself: how to read it, and what in it
+     is worth acting on. */
+  p.caption { margin: 0 0 2mm 0; font-size: 7.5pt; color: #777; }
+  p.flag { margin: 1.5mm 0 0 0; font-size: 8pt; }
 
   /* Quota pies. A fixed table rather than floats or flex, so that the
      cells are the same width whether a project has four quotas or six,
@@ -132,6 +142,7 @@
   table.pies p { margin: 0; font-size: 7.5pt; line-height: 1.3; }
   table.pies p.label { color: #1864ab; }
   table.pies p.percent { color: #777; }
+  table.pies p.warning { margin-top: 0.4mm; font-size: 7.5pt; }
 
   /* A table too wide for portrait gets landscape pages of its own. */
   @page wide { size: A4 landscape; }
@@ -254,6 +265,9 @@
     {% endfor %}
   </tbody>
 </table>
+{% for note in resources.notes %}
+<p class="flag warn">{{ note }}</p>
+{% endfor %}
 {% endif %}
 
 {% if quotas %}
@@ -270,6 +284,9 @@
       <p class="amount">{{ pie.amount }}</p>
       {% if pie.percent %}
       <p class="percent">{{ pie.percent }}</p>
+      {% endif %}
+      {% if pie.warning %}
+      <p class="warning {{ pie.tone }}">{{ pie.warning }}</p>
       {% endif %}
       {% endif %}
     </td>
@@ -331,6 +348,36 @@
   {% endif %}
 </section>
 {% endfor %}
+{% if instances %}
+{# A plain section, not a chart: a project with many instances makes a
+   table that has to be allowed to run over a page, and its heading
+   repeats on every page it runs onto. #}
+<section>
+  {{ head(3, sections.telemetry.heads['per-instance']) }}
+  {% if instances.caption %}
+  <p class="caption">{{ instances.caption }}</p>
+  {% endif %}
+  <table class="rows compact">
+    <thead><tr>
+      {% for column in instances.columns %}
+      <th class="{{ column.class }}">{{ column.label }}</th>
+      {% endfor %}
+    </tr></thead>
+    <tbody>
+      {% for row in instances.rows %}
+      <tr>
+        {% for cell in row %}
+        <td class="{{ cell.class }}">{{ cell.value }}</td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if instances.note %}
+  <p class="flag warn">{{ instances.note }}</p>
+  {% endif %}
+</section>
+{% endif %}
 </section>
 {% endif %}
 
@@ -349,8 +396,8 @@
   <tbody>
     {% for row in table.rows %}
     <tr>
-      {% for value in row %}
-      <td class="{{ table.columns[loop.index0].class }}">{{ value }}</td>
+      {% for cell in row %}
+      <td class="{{ cell.class }}">{{ cell.value }}</td>
       {% endfor %}
     </tr>
     {% endfor %}
