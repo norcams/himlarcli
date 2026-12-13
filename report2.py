@@ -201,6 +201,12 @@ MONTH_NAMES = ('january', 'february', 'march', 'april', 'may', 'june',
                'december')
 MONTH_SHORTEST = 3
 
+# Joins the two ends of a period, as a range takes: an en dash, and
+# not the hyphen of a compound word. The dot separates two clauses of
+# a headline, where a dash would be read as part of a date range.
+PERIOD_DASH = '\u2013'
+CLAUSE_DOT = '\u00b7'
+
 # What the telemetry collects, as series key -> (resource type, metric,
 # aggregation, unit, conversion). The conversion turns one raw gnocchi
 # value into the unit, given the collection interval: a gauge ignores
@@ -992,6 +998,10 @@ def collect_telemetry(project, period, groups):
     telemetry = {
         'start': fmt_time(start),
         'end': fmt_time(end),
+        # The same period in words, for a headline to carry. Phrased
+        # here, where both ends are still datetimes, rather than read
+        # back out of the two strings above.
+        'period': period_phrase(start, end),
         'groups': groups,
         'instances': len(instances),
         'allocated_vcpus': sum(int(instance.flavor.get('vcpus') or 0)
@@ -2215,6 +2225,7 @@ def pdf_view(report):
     charts = pdf_charts(telemetry)
     tables = pdf_tables(report)
     return {'metadata': report['metadata'],
+            'headline': pdf_headline(report),
             'facts': pdf_facts(report['metadata']),
             'fields': pdf_fields(report['metadata']),
             'users': pdf_users(report),
@@ -2281,6 +2292,22 @@ def pdf_outline(resources, quotas, charts, tables, telemetry):
                          'anchor': f'sec-{key}',
                          'heads': heads}
     return sections
+
+def pdf_headline(report):
+    """
+    The title of the pdf and the line that goes under it.
+
+    That line says what the report covers, which is two things at
+    once: the lists and the quotas are the project as it stands, while
+    the telemetry covers a period that is over. Both are named, so
+    that no figure can be read as being about the wrong time.
+    """
+    period = (report.get('telemetry') or {}).get('period')
+    standing = f'as of {long_date(datetime.now(timezone.utc))}'
+    return {'title': f"Usage report for {report['metadata']['name']}",
+            'covers': (f'Telemetry for {period} {CLAUSE_DOT} '
+                       f'resources {standing}'
+                       if period else f'Resources {standing}')}
 
 def pdf_facts(metadata):
     """
@@ -2835,6 +2862,47 @@ def parse_timestamp(value, option):
 def fmt_time(timestamp):
     """Format a period end for a header or an axis label."""
     return timestamp.strftime('%Y-%m-%d %H:%M')
+
+def period_phrase(start, end):
+    """
+    A period in words, for the line under the title of the report.
+
+    Said in days rather than to the minute: a headline is there to be
+    taken in at a glance, and the telemetry section states the period
+    exactly a page later. A period closing at a midnight ran to the
+    day before it - a November report covers the 1st to the 30th, not
+    to the 1st of December - and one cut off part way through a day
+    ran to that day.
+    """
+    return day_span(start, end - timedelta(days=1) if on_midnight(end)
+                    else end)
+
+def on_midnight(timestamp):
+    """Whether a timestamp falls on the opening of a day."""
+    return (timestamp.hour, timestamp.minute) == (0, 0)
+
+def day_span(first, last):
+    """
+    Two dates as one phrase, with each part said once: the month
+    written once when both days fall in it, and the year once when
+    both fall in the same year.
+    """
+    if first.date() == last.date():
+        return long_date(last)
+    if (first.year, first.month) == (last.year, last.month):
+        return f'{first.day}{PERIOD_DASH}{long_date(last)}'
+    if first.year == last.year:
+        return (f'{first.day} {month_title(first)} '
+                f'{PERIOD_DASH} {long_date(last)}')
+    return f'{long_date(first)} {PERIOD_DASH} {long_date(last)}'
+
+def long_date(timestamp):
+    """A date as a reader says it: 30 November 2026."""
+    return f'{timestamp.day} {month_title(timestamp)} {timestamp.year}'
+
+def month_title(timestamp):
+    """The name of the month, written for a headline."""
+    return MONTH_NAMES[timestamp.month - 1].capitalize()
 
 def short_date(timestamp):
     """

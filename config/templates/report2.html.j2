@@ -9,7 +9,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>{{ metadata.name }} - project report</title>
+<title>{{ headline.title }}</title>
 <style>
   @page {
     size: A4;
@@ -20,8 +20,11 @@
     @bottom-left { content: "Generated {{ generated }} UTC"; font: 8pt "DejaVu Sans"; color: #777; }
   }
   body { font: 9.5pt/1.45 "DejaVu Sans", sans-serif; color: #222; }
-  h1 { font-size: 19pt; margin: 0 0 1mm 0; }
-  h1 .id { font-size: 9pt; font-weight: normal; color: #777; }
+  h1 { font-size: 19pt; margin: 0 0 1.5mm 0; }
+  /* The line under the title, saying what the report covers. Set
+     apart from the description below it, which is the project's own
+     words and not the report's. */
+  p.covers { margin: 0 0 2.5mm 0; font-size: 10pt; color: #555; }
   /* A numbered section heading. Each section opens a page, so the
      heading needs no space above it. */
   h2 { font-size: 14pt; margin: 0 0 3mm 0; padding-bottom: 1mm;
@@ -174,7 +177,8 @@
 </head>
 <body>
 
-<h1>{{ metadata.name }}<br><span class="id">{{ metadata.id }}</span></h1>
+<h1>{{ headline.title }}</h1>
+<p class="covers">{{ headline.covers }}</p>
 {% if metadata.description and metadata.description != '(none)' %}
 <p class="desc">{{ metadata.description }}</p>
 {% endif %}
