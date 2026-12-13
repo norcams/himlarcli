@@ -60,12 +60,54 @@
   section.level1 { break-before: page; }
   section.level1.opening { break-before: auto; margin-top: 8mm; }
 
-  /* The metadata block: a two column list that may not be split. */
+  /* The strip of facts across the head of the key information: the
+     few things a reader wants before any other. A fixed table so that
+     the cells are the same width whatever is in them. */
+  table.facts { width: 100%; table-layout: fixed; border-collapse: collapse;
+                margin: 0 0 6mm 0; break-inside: avoid; }
+  table.facts td { vertical-align: top; padding: 1.6mm 3mm 1.6mm 0;
+                   border-top: 0.6pt solid #1864ab;
+                   border-bottom: 0.2pt solid #ddd; }
+  table.facts p { margin: 0; }
+  table.facts p.label { font-size: 7pt; letter-spacing: 0.4pt;
+                        text-transform: uppercase; color: #888; }
+  table.facts p.value { font-size: 11.5pt; margin-top: 0.6mm; }
+  table.facts p.note { font-size: 7.5pt; color: #777; margin-top: 0.3mm; }
+
+  /* A figure that wants reading twice: an end date close enough to
+     plan around, or one already past. */
+  .warn { color: #b26a00; }
+  .alarm { color: #b02a37; font-weight: bold; }
+
+  /* The project's own fields, in two columns so that the page is read
+     across and not down a thin strip of it. */
+  table.split { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  table.split > tr > td, table.split td.half { vertical-align: top;
+                                               padding-right: 8mm; }
+  p.group { margin: 0 0 1.5mm 0; font-size: 8pt; font-weight: bold;
+            letter-spacing: 0.3pt; text-transform: uppercase; color: #888;
+            border-bottom: 0.2pt solid #e6e6e6; padding-bottom: 0.8mm; }
   table.fields { border-collapse: collapse; width: 100%; }
-  table.fields th { width: 32mm; text-align: left; vertical-align: top;
+  table.fields th { width: 23mm; text-align: left; vertical-align: top;
                     font-weight: normal; color: #1864ab; padding: 0.6mm 2mm 0.6mm 0; }
   table.fields td { vertical-align: top; padding: 0.6mm 0; }
   table.fields td.users { white-space: pre-line; }
+  /* Small enough that a uuid fits the column whole: broken over two
+     lines it reads as two things rather than one. */
+  table.fields td.id { font-size: 7.5pt; color: #555; }
+
+  /* The resource counts: a kind to a row, a region to a column. */
+  table.counts { border-collapse: collapse; margin-bottom: 2mm; }
+  table.counts th, table.counts td { padding: 0.9mm 4mm 0.9mm 0;
+                                     text-align: right; white-space: nowrap; }
+  table.counts th { font-size: 7pt; letter-spacing: 0.4pt;
+                    text-transform: uppercase; color: #888;
+                    font-weight: normal; border-bottom: 0.4pt solid #bbb; }
+  table.counts th.kind, table.counts td.kind { text-align: left;
+                                               padding-right: 8mm; }
+  table.counts td.kind { color: #1864ab; }
+  table.counts td { border-bottom: 0.2pt solid #eee; }
+  table.counts .total { font-weight: bold; }
 
   /* Resource tables. thead repeats on every page it spills onto, which
      is the whole reason this is html and not hand placed flowables. */
@@ -149,18 +191,70 @@
 <section class="level1{% if not contents %} opening{% endif %}" id="{{ sections.info.anchor }}">
 {{ head(2, sections.info) }}
 
+<table class="facts"><tr>
+  {% for fact in facts %}
+  <td>
+    <p class="label">{{ fact.label }}</p>
+    <p class="value{% if fact.tone %} {{ fact.tone }}{% endif %}">{{ fact.value }}</p>
+    {% if fact.note %}
+    <p class="note{% if fact.tone %} {{ fact.tone }}{% endif %}">{{ fact.note }}</p>
+    {% endif %}
+  </td>
+  {% endfor %}
+</tr></table>
+
 {{ head(3, sections.info.heads.project) }}
-<table class="fields">
-  {% for label, value in fields %}
-  <tr><th>{{ label }}</th><td>{{ value }}</td></tr>
-  {% endfor %}
-  {% for label, names in users %}
-  <tr><th>{{ label }}</th><td class="users">{{ names | join('\n') }}</td></tr>
-  {% endfor %}
-  {% for label, value in counts %}
-  <tr><th>{{ label }}</th><td>{{ value }}</td></tr>
-  {% endfor %}
+<table class="split"><tr>
+  <td class="half">
+    <p class="group">Contact</p>
+    <table class="fields">
+      {% for label, value in fields %}
+      <tr>
+        <th>{{ label }}</th>
+        <td{% if label == 'Project ID' %} class="id"{% endif %}>{{ value }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </td>
+  <td class="half">
+    <p class="group">Members</p>
+    <table class="fields">
+      {% for label, names in users %}
+      <tr><th>{{ label }}</th><td class="users">{{ names | join('\n') }}</td></tr>
+      {% else %}
+      <tr><td>(none)</td></tr>
+      {% endfor %}
+    </table>
+  </td>
+</tr></table>
+
+{% if resources %}
+{{ head(3, sections.info.heads.resources) }}
+<table class="counts">
+  <thead><tr>
+    <th class="kind">Resource</th>
+    {% for region in resources.regions %}
+    <th>{{ region }}</th>
+    {% endfor %}
+    {% if resources.totals %}
+    <th>Total</th>
+    {% endif %}
+  </tr></thead>
+  <tbody>
+    {% for row in resources.rows %}
+    <tr>
+      <td class="kind">{{ row.label }}</td>
+      {% for cell in row.cells %}
+      <td>{{ cell }}</td>
+      {% endfor %}
+      {% if resources.totals %}
+      <td class="total">{{ row.total }}</td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+  </tbody>
 </table>
+{% endif %}
 
 {% if quotas %}
 {{ head(3, sections.info.heads.quotas) }}
@@ -240,9 +334,9 @@
 </section>
 {% endif %}
 
-{% if sections.resources %}
-<section class="level1" id="{{ sections.resources.anchor }}">
-{{ head(2, sections.resources) }}
+{% if sections.lists %}
+<section class="level1" id="{{ sections.lists.anchor }}">
+{{ head(2, sections.lists) }}
 {% for table in tables %}
 <section{% if table.wide %} class="wide"{% endif %}>
 <h3 id="{{ table.anchor }}"><span class="num">{{ table.number }}</span> {{ table.title }}</h3>

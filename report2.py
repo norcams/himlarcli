@@ -295,7 +295,20 @@ PDF_TEMPLATE = 'config/templates/report2.html.j2'
 # section the project has nothing for would have been.
 PDF_SECTIONS = (('info', 'Key information'),
                 ('telemetry', 'Telemetry'),
-                ('resources', 'Resources'))
+                ('lists', 'Resource lists'))
+
+# What the key information counts, as key -> label, and which of them
+# is not a regional resource. Instances first: it is what a reader
+# looks for, and the rest are read against it.
+PDF_RESOURCE_ROWS = (('instances', 'Instances'),
+                     ('volumes', 'Volumes'),
+                     ('images', 'Images'),
+                     ('zones', 'DNS zones'))
+PDF_GLOBAL_RESOURCES = ('zones',)
+
+# How near its end date a project has to be for the pdf to say so in
+# the colour of a warning rather than in passing.
+PDF_EXPIRY_SOON = 30
 
 # Page geometry of a plot, in the svg's own user units. The svg is
 # scaled to the column by css, so these only set the aspect ratio and
@@ -1744,19 +1757,21 @@ def output_pdf(report, path):
                       autoescape=select_autoescape(['html', 'j2']),
                       trim_blocks=True, lstrip_blocks=True)
     template = env.get_template(PDF_TEMPLATE)
+    resources = pdf_resources(report)
     quotas = pdf_quotas(report.get('quotas') or {})
     charts = pdf_charts(report.get('telemetry') or {})
     tables = pdf_tables(report)
     html = template.render(
         metadata=report['metadata'],
-        fields=pdf_metadata(report['metadata']),
+        facts=pdf_facts(report['metadata']),
+        fields=pdf_fields(report['metadata']),
         users=pdf_users(report),
-        counts=pdf_counts(report),
+        resources=resources,
         quotas=quotas,
         tables=tables,
         telemetry=report.get('telemetry'),
         charts=charts,
-        sections=pdf_outline(quotas, charts, tables),
+        sections=pdf_outline(resources, quotas, charts, tables),
         generated=fmt_time(datetime.now(timezone.utc)))
     # base_url lets the template reach a logo or a stylesheet by a path
     # relative to the repo, and weasyprint refuses to guess one.
@@ -1766,7 +1781,7 @@ def output_pdf(report, path):
         himutils.fatal(f'could not write {path}: {exc}')
     console.print(f'wrote {path}')
 
-def pdf_outline(quotas, charts, tables):
+def pdf_outline(resources, quotas, charts, tables):
     """
     Number the sections of the pdf and give every heading an anchor.
 
@@ -1783,11 +1798,12 @@ def pdf_outline(quotas, charts, tables):
     look them up.
     """
     holds = {'info': [('project', 'Project')]
+                     + ([('resources', 'Resources')] if resources else [])
                      + ([('quotas', 'Quotas')] if quotas else []),
              'telemetry': [(chart['group'], chart['title'])
                            for chart in charts],
-             'resources': [(table['key'], table['title'])
-                           for table in tables]}
+             'lists': [(table['key'], table['title'])
+                       for table in tables]}
     # Keyed by the subsection each belongs to, which is the only name
     # the outline knows them by.
     carriers = {chart['group']: chart for chart in charts}
@@ -1812,20 +1828,59 @@ def pdf_outline(quotas, charts, tables):
                          'heads': heads}
     return sections
 
-def pdf_metadata(metadata):
-    """The metadata block, as (label, value) in the printed order."""
-    accesses = metadata['accesses']
-    fields = [('ID', metadata['id']),
-              ('Admin', metadata['admin']),
-              ('Contact', metadata['contact']),
-              ('Type', metadata['type']),
-              ('Organization', metadata['org']),
-              ('Created', metadata['created']),
-              ('Enddate', metadata['enddate']),
-              ('Accesses', ' '.join(accesses) if accesses else '(none)')]
+def pdf_facts(metadata):
+    """
+    The few facts a reader wants before any other, laid across the
+    head of the section: what kind of project this is, whose it is,
+    since when, and how long it has left.
+
+    A project that is not enabled says so here as well, since a
+    disabled project explains everything else on the page.
+    """
+    label, note, tone = expiry_note(metadata['enddate'])
+    facts = [{'label': 'Type', 'value': metadata['type']},
+             {'label': 'Organization', 'value': metadata['org']},
+             {'label': 'Created', 'value': metadata['created']},
+             {'label': label, 'value': metadata['enddate'],
+              'note': note, 'tone': tone}]
     if not metadata['enabled']:
-        fields.append(('Status', 'disabled'))
-    return fields
+        facts.append({'label': 'Status', 'value': 'disabled',
+                      'tone': 'alarm'})
+    return facts
+
+def expiry_note(enddate):
+    """
+    How to head and how to read a project's end date: 'in 18 days'
+    takes no working out, where a date three weeks off does, and that
+    is what the reader of the report is after.
+
+    Counted in whole days from today, so that a date tomorrow is one
+    day off whatever the hour. A date that cannot be read, and the
+    absence of one, get no note at all rather than a guess.
+    """
+    try:
+        end = datetime.strptime(str(enddate)[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return 'Expires', '', ''
+    days = (end - datetime.now(timezone.utc).date()).days
+    if days < 0:
+        return 'Expired', f'{-days} days ago', 'alarm'
+    if days == 0:
+        return 'Expires', 'today', 'alarm'
+    return ('Expires', f'in {days} days',
+            'warn' if days <= PDF_EXPIRY_SOON else '')
+
+def pdf_fields(metadata):
+    """
+    The rest of the project's own fields, as (label, value) in the
+    printed order. What a reader would write down to ask about the
+    project: who answers for it, who may reach it, and its id.
+    """
+    accesses = metadata['accesses']
+    return [('Admin', metadata['admin']),
+            ('Contact', metadata['contact']),
+            ('Accesses', ', '.join(accesses) if accesses else '(none)'),
+            ('Project ID', metadata['id'])]
 
 def pdf_users(report):
     """
@@ -1839,12 +1894,54 @@ def pdf_users(report):
     return [(labels.get(role, role.capitalize()), report['users'][role])
             for role in order if role in report['users']]
 
-def pdf_counts(report):
-    """The resource counts, or nothing when the resources are listed."""
+def pdf_resources(report):
+    """
+    What the project runs, as a count of each kind of resource in each
+    region, with a total where there is more than one region.
+
+    The counts come from the counting pass when the report has one and
+    are tallied from the listings when it does not, so that the
+    summary is there whether or not every resource is listed in full
+    further down. A kind the project has none of is still a row, since
+    'none' is an answer the reader came for.
+    """
     counts = report.get('counts') or {}
-    return [(key.capitalize(), format_count(counts[key]))
-            for key in ('zones', 'volumes', 'images', 'instances')
-            if key in counts]
+    used = sorted(regions)
+    rows = []
+    # A total is worth a column of its own once there is more than one
+    # region to add up, and is the only place a resource that belongs
+    # to no region has to be counted.
+    totals = len(used) > 1
+    for key, label in PDF_RESOURCE_ROWS:
+        tally = counts.get(key)
+        if tally is None and key in report:
+            tally = resource_tally(report[key], key)
+        if tally is None:
+            continue
+        if key in PDF_GLOBAL_RESOURCES:
+            # Not a regional resource: counted once, and the region
+            # columns left empty rather than filled with a number that
+            # would be the same in each.
+            rows.append({'label': label, 'cells': [''] * len(used),
+                         'total': str(tally)})
+            totals = True
+        else:
+            rows.append({'label': label,
+                         'cells': [str(tally.get(region, 0))
+                                   for region in used],
+                         'total': str(sum(tally.values()))})
+    if not rows:
+        return None
+    return {'regions': used, 'rows': rows, 'totals': totals}
+
+def resource_tally(rows, key):
+    """Count listed resources, per region unless the kind is global."""
+    if key in PDF_GLOBAL_RESOURCES:
+        return len(rows)
+    tally = {}
+    for row in rows:
+        tally[row['region']] = tally.get(row['region'], 0) + 1
+    return tally
 
 def pdf_quotas(quotas):
     """
