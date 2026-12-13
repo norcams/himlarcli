@@ -21,6 +21,11 @@
   }
   body { font: 9.5pt/1.45 "DejaVu Sans", sans-serif; color: #222; }
   h1 { font-size: 19pt; margin: 0 0 1.5mm 0; }
+  /* The logo, set against the title rather than above it, so that the
+     front page opens with one band and not two. It floats, so that a
+     long title wraps beside it instead of under it, and the contents
+     below clear it. */
+  img.logo { float: right; height: 17mm; margin: 0 0 4mm 6mm; }
   /* The line under the title, saying what the report covers. Set
      apart from the description below it, which is the project's own
      words and not the report's. */
@@ -44,7 +49,7 @@
   /* Table of contents. The page numbers are not written here: each
      entry links to its heading and target-counter() fills in the page
      the heading ended up on, so the contents cannot go stale. */
-  nav.toc { margin-top: 12mm; }
+  nav.toc { clear: both; margin-top: 12mm; }
   nav.toc h2 { font-size: 11.5pt; }
   nav.toc ul { list-style: none; margin: 0; padding: 0; }
   nav.toc li { margin: 1.2mm 0; font-weight: bold; }
@@ -60,7 +65,7 @@
      point at a section start and not into the middle of one. The
      first section follows the title straight on when there are no
      contents, rather than leaving a page with a title alone on it. */
-  section.level1 { break-before: page; }
+  section.level1 { break-before: page; clear: both; }
   section.level1.opening { break-before: auto; margin-top: 8mm; }
 
   /* The strip of facts across the head of the key information: the
@@ -177,6 +182,9 @@
 </head>
 <body>
 
+{% if logo %}
+<img class="logo" src="{{ logo }}" alt="NREC">
+{% endif %}
 <h1>{{ headline.title }}</h1>
 <p class="covers">{{ headline.covers }}</p>
 {% if metadata.description and metadata.description != '(none)' %}

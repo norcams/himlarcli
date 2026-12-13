@@ -345,6 +345,12 @@ QUOTA_BAR_FREE = '░'
 # python.
 PDF_TEMPLATE = 'config/templates/report2.html.j2'
 
+# The logo on the front page, drawn dark for the white page it sits
+# on. A path relative to the repo, which is what the template is given
+# as its base url. A report is still a report without it, so a missing
+# file leaves the page without a logo rather than stopping the run.
+PDF_LOGO = 'config/graphics/nrec-horizontal_dark.svg'
+
 # The sections the pdf is divided into, in order, as (key, title).
 # Everything the report holds belongs to one of them. A section with
 # nothing in it is left out and the rest are renumbered, so the numbers
@@ -2225,6 +2231,7 @@ def pdf_view(report):
     charts = pdf_charts(telemetry)
     tables = pdf_tables(report)
     return {'metadata': report['metadata'],
+            'logo': pdf_logo(),
             'headline': pdf_headline(report),
             'facts': pdf_facts(report['metadata']),
             'fields': pdf_fields(report['metadata']),
@@ -2292,6 +2299,16 @@ def pdf_outline(resources, quotas, charts, tables, telemetry):
                          'anchor': f'sec-{key}',
                          'heads': heads}
     return sections
+
+def pdf_logo():
+    """
+    The logo for the front page, or nothing if it is not there.
+
+    weasyprint would leave a gap and a warning for a file it cannot
+    fetch, which is a poor way for a report to tell anyone that an
+    install is incomplete.
+    """
+    return PDF_LOGO if os.path.isfile(himutils.get_abs_path(PDF_LOGO)) else None
 
 def pdf_headline(report):
     """
