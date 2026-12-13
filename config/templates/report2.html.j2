@@ -16,11 +16,12 @@
     margin: 18mm 15mm 16mm 15mm;
     @top-left { content: "{{ metadata.name }}"; font: 8pt "DejaVu Sans"; color: #777; }
 {% if mark %}
-    /* The mark runs in the header of every page. A background and
-       not content, since a margin box draws a url at whatever size
-       the file gives, and this one gives some 50mm. The box is
-       the full height of the header band so that the mark sits on
-       the same line as the project name opposite it. */
+    /* The mark runs in the header of every page but the front one,
+       which carries the whole logo beside the title already. A
+       background and not content, since a margin box draws a url at
+       whatever size the file gives, and this one gives some 50mm.
+       The box is the full height of the header band so that the mark
+       sits on the same line as the project name opposite it. */
     @top-right { content: ""; width: 16mm; height: 100%;
                  background: url("{{ mark }}") no-repeat right center;
                  background-size: auto 10mm; }
@@ -30,6 +31,11 @@
     @bottom-right { content: counter(page) " / " counter(pages); font: 8pt "DejaVu Sans"; color: #777; }
     @bottom-left { content: "Generated {{ generated }} UTC"; font: 8pt "DejaVu Sans"; color: #777; }
   }
+{% if mark %}
+  /* One cloud above another is a doubled logo and not a design, so
+     the front page is left to the logo beside its title. */
+  @page :first { @top-right { background: none; } }
+{% endif %}
   body { font: 9.5pt/1.45 "DejaVu Sans", sans-serif; color: #222; }
   h1 { font-size: 19pt; margin: 0 0 1.5mm 0; }
   /* The logo, set against the title rather than above it, so that the
