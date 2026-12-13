@@ -4,7 +4,7 @@ actions:
   list:           'List instances for migration'
   migrate:        'Migrate instances from source host to specific target host'
   drain:          'Migrate instances from source host to any host'
-  instance:       'Migrate single instance to specific target host'
+  instance:       'Migrate one or more instances to specific target host'
 #  show:           'Show active live-migration process(es) for instance'
 #  abort:          'Abort a running live migration'
 #  force-complete: 'Force-complete a running live migration'
@@ -18,7 +18,8 @@ opt_args:
 #    'sub':      ['instance', 'show', 'abort', 'force-complete']
     'sub':      ['instance']
     'metavar':  'instance'
-    'help':     'Instance ID'
+    'nargs':    '+'
+    'help':     'Instance ID(s), space separated'
   'target':
     'sub':      ['migrate', 'instance']
     'metavar':  'target'
@@ -76,4 +77,11 @@ opt_args:
     'action':   'store_const'
     'const':    true
     'default':  false
- 
+
+  '--assume-yes':
+    'sub':      ['instance', 'drain']
+    'dest':     'assume_yes'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
+    'help':     'Do not ask for confirmation before migrating'

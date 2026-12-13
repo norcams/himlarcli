@@ -427,5 +427,7 @@ def compare_checksum(checksum, checksum_url, logger):
 
 def checksum_file(file_path, checksum_type='sha256'):
     digest = getattr(hashlib, checksum_type)()
-    digest.update(open(file_path,'rb').read())
+    with open(file_path, 'rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(chunk)
     return digest.hexdigest()

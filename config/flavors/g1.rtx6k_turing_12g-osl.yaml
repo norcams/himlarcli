@@ -8,7 +8,7 @@ properties:
   resources:VGPU: '1'
   trait:CUSTOM_NREC_VGPU_RTX6000_TURING_12G: 'required'
 g1.rtx6k_turing_12g:
-  'g1.rtx6k_turing_12g.a':
+  'g1.rtx6k_turing_12g.2xlarge':
     vcpus: 8
     ram: 61440 # 60 GiB
     disk: 60

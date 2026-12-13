@@ -15,6 +15,7 @@ sensu_go
 prettytable==0.7.2
 rich
 requests
+boto3
 urllib3
 PyMySQL
 SQLAlchemy

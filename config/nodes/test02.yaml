@@ -52,11 +52,11 @@ nodes:
     compute_resource: controller-02
     hostgroup: 6
   controller-01:
-    mac: 18:66:da:81:6d:3a 
+    mac: 18:66:da:81:6d:3a
   controller-02:
     mac: 18:66:da:81:8d:6a
   controller-03:
-    mac: 24:6e:96:74:87:58
+    mac: a0:36:9f:e5:d3:b1
   controller-04:
     mac: 24:6e:96:74:84:80
   dashboard-01:

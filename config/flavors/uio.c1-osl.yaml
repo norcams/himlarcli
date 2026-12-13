@@ -26,11 +26,11 @@ uio.c1:
     vcpus: 16
     ram: 32768 # 32 GiB
     disk: 60
-  'uio.c1.6xlarge':
-    vcpus: 24
-    ram: 49152 # 48 GiB
-    disk: 60
-  'uio.c1.8xlarge':
-    vcpus: 32
-    ram: 65536 # 64 GiB
-    disk: 60
+#  'uio.c1.6xlarge':
+#    vcpus: 24
+#    ram: 49152 # 48 GiB
+#    disk: 60
+#  'uio.c1.8xlarge':
+#    vcpus: 32
+#    ram: 65536 # 64 GiB
+#    disk: 60
