@@ -345,11 +345,13 @@ QUOTA_BAR_FREE = '░'
 # python.
 PDF_TEMPLATE = 'config/templates/report2.html.j2'
 
-# The logo on the front page, drawn dark for the white page it sits
-# on. A path relative to the repo, which is what the template is given
-# as its base url. A report is still a report without it, so a missing
-# file leaves the page without a logo rather than stopping the run.
+# The logo on the front page and the mark that runs in the header of
+# every page, both drawn dark for the white page they sit on. Paths
+# relative to the repo, which is what the template is given as its
+# base url. A report is still a report without them, so a missing file
+# leaves the page without one rather than stopping the run.
 PDF_LOGO = 'config/graphics/nrec-horizontal_dark.svg'
+PDF_MARK = 'config/graphics/nrec-logo-only.svg'
 
 # The sections the pdf is divided into, in order, as (key, title).
 # Everything the report holds belongs to one of them. A section with
@@ -2231,7 +2233,8 @@ def pdf_view(report):
     charts = pdf_charts(telemetry)
     tables = pdf_tables(report)
     return {'metadata': report['metadata'],
-            'logo': pdf_logo(),
+            'logo': pdf_graphic(PDF_LOGO),
+            'mark': pdf_graphic(PDF_MARK),
             'headline': pdf_headline(report),
             'facts': pdf_facts(report['metadata']),
             'fields': pdf_fields(report['metadata']),
@@ -2300,15 +2303,15 @@ def pdf_outline(resources, quotas, charts, tables, telemetry):
                          'heads': heads}
     return sections
 
-def pdf_logo():
+def pdf_graphic(path):
     """
-    The logo for the front page, or nothing if it is not there.
+    A graphic for the template to place, or nothing if it is not there.
 
     weasyprint would leave a gap and a warning for a file it cannot
     fetch, which is a poor way for a report to tell anyone that an
     install is incomplete.
     """
-    return PDF_LOGO if os.path.isfile(himutils.get_abs_path(PDF_LOGO)) else None
+    return path if os.path.isfile(himutils.get_abs_path(path)) else None
 
 def pdf_headline(report):
     """

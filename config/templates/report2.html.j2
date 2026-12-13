@@ -15,7 +15,18 @@
     size: A4;
     margin: 18mm 15mm 16mm 15mm;
     @top-left { content: "{{ metadata.name }}"; font: 8pt "DejaVu Sans"; color: #777; }
+{% if mark %}
+    /* The mark runs in the header of every page. A background and
+       not content, since a margin box draws a url at whatever size
+       the file gives, and this one gives some 50mm. The box is
+       the full height of the header band so that the mark sits on
+       the same line as the project name opposite it. */
+    @top-right { content: ""; width: 16mm; height: 100%;
+                 background: url("{{ mark }}") no-repeat right center;
+                 background-size: auto 10mm; }
+{% else %}
     @top-right { content: "NREC project report"; font: 8pt "DejaVu Sans"; color: #777; }
+{% endif %}
     @bottom-right { content: counter(page) " / " counter(pages); font: 8pt "DejaVu Sans"; color: #777; }
     @bottom-left { content: "Generated {{ generated }} UTC"; font: 8pt "DejaVu Sans"; color: #777; }
   }
