@@ -36,6 +36,12 @@ commands — copy-paste them into another terminal. With --parallel,
 each lane can be re-planned on its own (plan -a AGG <that lane's
 hosts>): the stored lane groups keep the other lanes' unfinished
 hosts out of both drain and landing.
+
+DISABLED hosts are never landing space (nor drained): a host an
+older, still-running plan has disabled stays untouched by a re-run
+until that plan finishes maintenance and re-enables + marks it.
+This makes it safe to plan AND execute a second pass while a first
+plan is still in flight.
 """
 
 import json
@@ -378,7 +384,8 @@ def build_plan(hosts, to_patch, scope_label,
     """
     hosts: {short: {short, fqdn, state, status, cap_mb, used_mb, cap_vcpu,
                     used_vcpu, items[{name,ram_mb,vcpus}], immovable}}
-    to_patch: set of short names to drain (others only landing space).
+    to_patch: set of short names to drain (enabled others only landing
+    space; DISABLED hosts are neither drained nor landing space).
     Prints the plan; no OpenStack calls: unit-testable.
 
     Order: drain hosts by ascending used RAM. Aggregate feasibility is
@@ -415,37 +422,52 @@ def build_plan(hosts, to_patch, scope_label,
     drain = [h for h in up if h['status'] == 'ENABLED' and h['short'] in to_patch]
     spares = [h for h in up if h['status'] == 'DISABLED']
     down = [h for h in hosts.values() if h['state'] != 'UP']
-    total_c = sum(h['cap_mb'] for h in up) / 1024
-    total_u = sum(h['used_mb'] for h in up) / 1024
+    # land: hosts this plan may use at all. DISABLED hosts are excluded
+    # from drain AND landing: while an older plan is still running it
+    # disables hosts it has drained, and a re-run must not land VMs on
+    # them before that plan's maintenance is done (enable + mark returns
+    # a host to the landing pool).
+    land = [h for h in up if h['status'] != 'DISABLED']
+    total_c = sum(h['cap_mb'] for h in land) / 1024
+    total_u = sum(h['used_mb'] for h in land) / 1024
     free = {s: h['cap_mb'] - h['used_mb'] for s, h in hosts.items()
-            if h['state'] == 'UP'}
+            if h['state'] == 'UP' and h['status'] != 'DISABLED'}
     free_vcpu = {s: h['cap_vcpu'] - h['used_vcpu'] for s, h in hosts.items()
-                 if h['state'] == 'UP'}
+                 if h['state'] == 'UP' and h['status'] != 'DISABLED'}
     # Disk is a third constraint only on hosts/aggregates with local disk
     # (placement DISK_GB inventory); None = not tracked, constraint off.
     free_disk = {s: h['cap_disk'] - h['used_disk'] for s, h in hosts.items()
-                 if h['state'] == 'UP' and h.get('cap_disk')}
+                 if (h['state'] == 'UP' and h['status'] != 'DISABLED'
+                     and h.get('cap_disk'))}
     # NumInstancesFilter ledger: remaining VM slots per host (None =
     # instance count unknown, constraint off for that host).
     inst_left = {s: (max_inst - h['n_inst'])
                  if (max_inst and h.get('n_inst') is not None)
-                 else None for s, h in hosts.items() if h['state'] == 'UP'}
+                 else None for s, h in hosts.items()
+                 if h['state'] == 'UP' and h['status'] != 'DISABLED'}
 
     for short in to_patch:
         if short not in hosts:
             print(f'WARNING: {short} not found in {scope_label}')
     print(f'Scope {scope_label}: {len(up)} up ({len(drain)} to drain, '
-          f'{len(spares)} disabled spare, {len(down)} down)')
-    total_cv = sum(h['cap_vcpu'] for h in up)
-    total_uv = sum(h['used_vcpu'] for h in up)
-    print(f'Cluster RAM: {total_u:.0f} GB used of {total_c:.0f} GB '
+          f'{len(spares)} disabled (fully excluded), {len(down)} down)')
+    total_cv = sum(h['cap_vcpu'] for h in land)
+    total_uv = sum(h['used_vcpu'] for h in land)
+    print(f'Pool RAM (enabled hosts — disabled hold nothing back): '
+          f'{total_u:.0f} GB used of {total_c:.0f} GB '
           f'(headroom {total_c - total_u:.0f} GB)')
-    print(f'Cluster vCPU: {total_uv:.0f} used of {total_cv:.0f} '
+    print(f'Pool vCPU (enabled hosts): {total_uv:.0f} used of {total_cv:.0f} '
           f'(overcommitted ceiling) (headroom {total_cv - total_uv:.0f})')
+    if spares:
+        d_gb = sum(h['cap_mb'] for h in spares) / 1024
+        du_gb = sum(h['used_mb'] for h in spares) / 1024
+        print(f'NOTE: {len(spares)} DISABLED host(s) carry {du_gb:.0f} GB on '
+              f'{d_gb:.0f} GB capacity — neither drained nor landing space; '
+              f'enable + mark to return them to the pool.')
     if free_disk:
-        cd = sum(h['cap_disk'] for h in up if h.get('cap_disk'))
-        ud = sum(h['used_disk'] for h in up if h.get('cap_disk'))
-        print(f'Cluster DISK (local-disk hosts only): {ud:.0f} GB used of '
+        cd = sum(h['cap_disk'] for h in land if h.get('cap_disk'))
+        ud = sum(h['used_disk'] for h in land if h.get('cap_disk'))
+        print(f'Pool DISK (enabled local-disk hosts only): {ud:.0f} GB used of '
               f'{cd:.0f} GB (headroom {cd - ud:.0f} GB)')
     for h in down:
         print(f'NOTE: {h["short"]} is DOWN: capacity not counted')
@@ -467,8 +489,9 @@ def build_plan(hosts, to_patch, scope_label,
     for h in spares:
         if h['used_mb'] > 0:
             print(f'WARNING: {h["short"]} is DISABLED but still holds '
-                  f'{h["used_mb"]/1024:.0f} GB — disabled hosts are landing '
-                  f'space only and are never drained. Enable it to include '
+                  f'{h["used_mb"]/1024:.0f} GB — disabled hosts are excluded '
+                  f'from the plan entirely (never drained, never landing '
+                  f'space), so those VMs stay put. Enable the host to use '
                   f'it in the plan, or drain it manually.')
     for h in hosts.values():
         if h['immovable']:
@@ -481,21 +504,21 @@ def build_plan(hosts, to_patch, scope_label,
     for h in drain:
         if h['cap_mb'] / 1024 + total_u > total_c:
             print(f'WARNING: {h["short"]}: own capacity ({h["cap_mb"]/1024:.0f} GB) '
-                  f'+ cluster use ({total_u:.0f} GB) exceeds total capacity '
+                  f'+ pool use ({total_u:.0f} GB) exceeds pool capacity '
                   f'({total_c:.0f} GB) — cannot drain alone')
         if h['cap_vcpu'] + total_uv > total_cv:
             print(f'WARNING: {h["short"]}: own vcpu capacity ({h["cap_vcpu"]:.0f}) '
-                  f'+ cluster use ({total_uv:.0f}) exceeds total vcpu capacity '
+                  f'+ pool use ({total_uv:.0f}) exceeds pool vcpu capacity '
                   f'({total_cv:.0f}) — cannot drain alone')
     if free_disk:
-        cd = sum(h['cap_disk'] for h in up if h.get('cap_disk'))
-        ud = sum(h['used_disk'] for h in up if h.get('cap_disk'))
+        cd = sum(h['cap_disk'] for h in land if h.get('cap_disk'))
+        ud = sum(h['used_disk'] for h in land if h.get('cap_disk'))
         for h in drain:
             if not h.get('cap_disk'):
                 continue
             if h['cap_disk'] + ud > cd:
                 print(f'WARNING: {h["short"]}: own disk capacity ({h["cap_disk"]:.0f} GB) '
-                      f'+ cluster disk use ({ud:.0f} GB) exceeds total disk capacity '
+                      f'+ pool disk use ({ud:.0f} GB) exceeds pool disk capacity '
                       f'({cd:.0f} GB) — cannot drain its local-disk VMs alone')
 
     # Drain smallest-used first; worst-fit: biggest VM first onto the target
