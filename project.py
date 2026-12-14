@@ -628,6 +628,7 @@ def action_access():
         'uio_flavor'            : [ 'bgo', 'osl' ],
         'uib_image'             : [ 'bgo' ],
         'uio_usitified'         : [ 'bgo', 'osl' ],
+        'uio_simple_usitified'  : [ 'bgo', 'osl' ],
         'ssd'                   : [ 'bgo', 'osl' ],
         'net_uib'               : [ 'bgo' ],
         'net_uio_dual'          : [ 'osl' ],
@@ -654,7 +655,8 @@ def action_access():
         'win_flavor'            : 'Access to Windows flavor set (win). Only BGO',
         'dedicated_flavor'      : 'Access to Dedicated flavor set (dedicated.m1a). Only OSL',
         'uio_flavor'            : 'Access to UiO flavor sets (uio.m1, uio.c1, uio.r1)',
-        'uio_usitified'         : 'Access to UiO Usitified images (*_usitified_*)',
+        'uio_usitified'         : 'Access to UiO Usitified images (uio_usitified_*)',
+        'uio_simple_usitified'  : 'Access to UiO Simple Usitified images (uio_simple_usitified_*)',
         'uib_image'             : 'Access to UiB Managed images ({rockylinux8,almalinux10}_uib_puppet)',
         'ssd'                   : 'Access to SSD volumes. Add quota separately',
         'net_uib'               : 'Access to UiB network',
@@ -891,6 +893,8 @@ def action_access():
         access_images.append('uib')
     elif resource == 'uio_usitified':
         access_images.append('uio-usitified')
+    elif resource == 'uio_simple_usitified':
+        access_images.append('uio-simple-usitified')
     elif resource == 'ssd':
         access_volumetype.append('mass-storage-ssd')
     elif resource == 'net_uib':

@@ -10,7 +10,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/rhel8-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
@@ -32,7 +32,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/rhel9-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
@@ -54,7 +54,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/rhel10-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
@@ -76,7 +76,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/debian12-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
@@ -98,7 +98,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/debian13-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
@@ -120,7 +120,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/ubuntu24-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
@@ -142,7 +142,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/ubuntu26-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
@@ -164,7 +164,7 @@ images:
       'prefix':   'osp-forge/dev'
       'manifest': 'channels/fedora-current-usitified/stable.json'
     'min_ram':          2048
-    'min_disk':         50
+    'min_disk':         60
     'visibility':       'shared'
     'owner':            'nrec-images'
     'properties':
