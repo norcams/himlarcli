@@ -331,6 +331,19 @@ def collect_hosts(aggregate, to_patch, ctx, max_inst=MAX_INSTANCES_PER_HOST):
     return hosts
 
 
+def pending_other_lanes(lanes_map, maintained, mine):
+    """Stored lane-group hosts this run must keep out of drain AND
+    landing: hosts that are neither marked done nor part of the
+    current host set (mine) are still being worked by another lane.
+    IMPORTANT: deliberately NOT filtered by the (lane-narrowed) scope
+    — the other lanes' hosts are precisely the ones missing from a
+    lane-scoped run's scope."""
+    if not mine:
+        return set()
+    return {s_ for grp in lanes_map.values()
+            for s_ in grp if s_ not in maintained and s_ not in mine}
+
+
 def update_lane_state(agg_label, new_groups):
     """Store (new_groups truthy) or drop the stored lane groups of one
     aggregate. Only full-scope plan runs call this; lane-scoped re-runs
@@ -748,13 +761,8 @@ def action_plan():
     # from landing, exactly the guarantee the printed plan was built on.
     lanes_map = state.get('_lanes', {}).get(agg_label, {})
     mine = set(options.source) if options.source else set()
-    pending_other = set()
-    if mine:
-        pending_other = {s_ for grp in lanes_map.values()
-                         for s_ in grp
-                         if s_ in scope and s_ not in maintained
-                         and s_ not in mine}
-    elif lanes_map:
+    pending_other = pending_other_lanes(lanes_map, maintained, mine)
+    if not mine and lanes_map:
         groups = '; '.join(f'{n}: {", ".join(g)}'
                            for n, g in sorted(lanes_map.items()))
         himutils.info('Stored lane groups active for this aggregate — '
