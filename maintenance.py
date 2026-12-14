@@ -609,9 +609,11 @@ def build_plan(hosts, to_patch, scope_label,
                     fids = [i['id'] for i in flagged]
                     projs = ', '.join(sorted({i.get('project') or '?'
                                               for i in flagged}))
+                    who = ', '.join(f"{i['id']} = {i['name']}"
+                                    for i in flagged)
                     blk.append('./migrate.py instance ' + ' '.join(fids) +
                                f' {t} --assume-yes   # {len(fids)} SENSITIVE '
-                               f'VM(s), projects: {projs}')
+                               f'VM(s), projects: {projs} — ' + who)
                 else:
                     for i in flagged:
                         proj = f'  ({i["project"]})' if i.get('project') else ''
@@ -698,6 +700,19 @@ def build_plan(hosts, to_patch, scope_label,
         for lane in lanes:
             lane.sort()          # keep global step order within a lane
     names = [chr(ord('A') + j) for j in range(k)]
+    if k > 1:
+        # Tag COORDINATE FIRST notes with their lane: owner outreach
+        # quotes this line, and the lane says which terminal's sequence
+        # actually runs that migration. Rewrite happens before both the
+        # print below and the lane-script write, so both carry it.
+        for j, lane in enumerate(lanes):
+            for i in lane:
+                steps[i]['lines'] = [
+                    ln.replace('# NOTE COORDINATE FIRST:',
+                               f'# NOTE COORDINATE FIRST (LANE {names[j]}):',
+                               1)
+                    if ln.startswith('# NOTE COORDINATE FIRST:') else ln
+                    for ln in steps[i]['lines']]
     if lane_record is not None and k > 1:
         # Persistable lane membership: action_plan stores this in the
         # state file so a per-lane re-plan knows which other-lane hosts
