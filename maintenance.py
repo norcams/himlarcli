@@ -378,8 +378,14 @@ def build_plan(hosts, to_patch, scope_label,
     # Returns steps: [{'short': host, 'assign': {target: [item]}, 'unplaced':
     # [item], 'lines': [...], 'used_gb': GB}]
     # maintained: hosts already serviced this campaign (skipped, landing space)
-    # parallel: K>1 groups steps into K lanes (disjoint drain hosts,
-    # balanced by drained GB); K=1 (default) output is unchanged.
+    # parallel: K>1 splits the drain hosts into K capacity-balanced lane
+    # GROUPS up front: a step may land VMs only on never-drained hosts or
+    # hosts of its own group, so dependency chains never cross groups and
+    # K groups yield K concurrent-safe lanes even with no marked/spare
+    # landing hosts (fresh campaign start). A VM landing on a same-group
+    # host that a later step drains is re-evicted by that drain step
+    # (printed again, marked 're-move from'). Lanes then pack whole
+    # chains. K=1 (default) output is unchanged (no groups, no re-moves).
     # lane_out: DIR also writes one executable script per lane.
     """
     hosts: {short: {short, fqdn, state, status, cap_mb, used_mb, cap_vcpu,
@@ -532,6 +538,48 @@ def build_plan(hosts, to_patch, scope_label,
           + ', '.join(h['short'] for h in order)
           + '\n')
 
+    # Parallel mode: split the drain hosts into lane GROUPS up front
+    # (snake draft over capacity-descending order = balanced per-group
+    # capacity). A step may land VMs only on never-drained hosts or on
+    # hosts of its own group: landing on another group's host is unsafe
+    # concurrently even if an earlier GLOBAL step drained it, because
+    # cross-lane execution order is unknowable. Within a group,
+    # landing on a future-drain host is safe: the drain step re-evicts
+    # the VM (carried dict below) and the chain keeps both steps in one
+    # lane, in global order. Chains therefore never cross groups, and
+    # the group count is an achievable lane count even at campaign
+    # start, when no settled landing capacity exists yet.
+    group_of = {}
+    carried = {}
+    if parallel > 1 and len(order) > 1:
+        k_req = min(parallel, len(order))
+        bycap = sorted(order, key=lambda h: -h['cap_mb'])
+        groups = [[] for _ in range(k_req)]
+        for n, hh in enumerate(bycap):
+            r, c = divmod(n, k_req)
+            groups[c if r % 2 == 0 else k_req - 1 - c].append(hh)
+        for j, g in enumerate(groups):
+            group_of.update({hh['short']: j for hh in g})
+        nf_gb = sum(v for s_, v in free.items() if s_ not in patched) / 1024
+        print(f'Parallel packing: drain hosts split into {k_req} '
+              'capacity-balanced group(s); a step may land only on '
+              'never-drained hosts or hosts of its own group, and VMs '
+              'landing on a same-group host that a later step drains are '
+              're-evicted by that step (printed as re-move).')
+        for j, g in enumerate(groups):
+            cg = sum(hh['cap_mb'] for hh in g) / 1024
+            ug = sum(hh['used_mb'] for hh in g) / 1024
+            for hh in g:
+                if hh['cap_mb'] / 1024 + ug > cg + nf_gb:
+                    print(f'WARNING: lane group {chr(65 + j)}: '
+                          f'{hh["short"]}: own capacity '
+                          f'({hh["cap_mb"]/1024:.0f} GB) + group use '
+                          f'({ug:.0f} GB) exceeds group capacity '
+                          f'({cg:.0f} GB) plus all never-drained space '
+                          f'({nf_gb:.0f} GB) — this group cannot drain '
+                          'on its own; lower --parallel')
+        print()
+
     failed, steps = [], []
     for step, h in enumerate(order, 1):
         unplaced = []
@@ -547,15 +595,27 @@ def build_plan(hosts, to_patch, scope_label,
         # drains: a step that lands VMs only on never-drained hosts has
         # no ordering dependency on any other step and can run in its
         # own lane concurrently. Drained-earlier hosts stay allowed as
-        # fallback (they create a same-lane chain dependency).
+        # fallback (they create a same-lane chain dependency). Parallel
+        # mode additionally RESTRICTS targets to never-drained hosts and
+        # its own lane group (see group_of above): another group's
+        # hosts, even ones an earlier global step drained, may not have
+        # run that step yet when this lane lands into them.
         if parallel > 1:
             rank = lambda n: (n in patched, n in future, -free[n])
         else:
             rank = lambda n: (n in future, -free[n])
-        for item in sorted(h['items'], key=lambda x: -x['ram_mb']):
+        # In parallel mode this step's drain also includes VMs an
+        # earlier step landed here (carried): without re-evicting them
+        # the host never goes EMPTY and the lane stalls at it.
+        step_items = h['items'] + carried.pop(h['short'], []) if parallel > 1 \
+            else h['items']
+        for item in sorted(step_items, key=lambda x: -x['ram_mb']):
             placed = False
             for t in sorted(free, key=rank):
                 if (t == h['short'] or t in exclude
+                        or (parallel > 1 and t in patched
+                            and group_of.get(t)
+                            != group_of.get(h['short']))
                         or free[t] < item['ram_mb']
                         or free_vcpu[t] < item['vcpus']
                         or (t in free_disk
@@ -570,6 +630,10 @@ def build_plan(hosts, to_patch, scope_label,
                 if inst_left.get(t) is not None:
                     inst_left[t] -= 1
                 assign.setdefault(t, []).append(item)
+                if parallel > 1 and t in future:
+                    ci = dict(item)
+                    ci['moved_from'] = h['short']
+                    carried.setdefault(t, []).append(ci)
                 placed = True
                 break
             if not placed:
@@ -589,8 +653,10 @@ def build_plan(hosts, to_patch, scope_label,
             if batch:
                 ids = [i['id'] for i in norm if i.get('id')]
                 if ids:
+                    n_re = sum(1 for i in norm if i.get('moved_from'))
+                    tail = f' (incl. {n_re} re-move(s))' if n_re else ''
                     blk.append('./migrate.py instance ' + ' '.join(ids) +
-                               f' {t} --assume-yes   # {len(ids)} VM(s)')
+                               f' {t} --assume-yes   # {len(ids)} VM(s){tail}')
             for i in norm:
                 if not i.get('id'):
                     blk.append(f'# lump, no list pasted: '
@@ -598,9 +664,11 @@ def build_plan(hosts, to_patch, scope_label,
                                f'# {i["ram_mb"]/1024:.0f} GB')
                 elif not batch:
                     proj = f'  ({i["project"]})' if i.get('project') else ''
+                    rem = (f'  (re-move from {i["moved_from"]})'
+                           if i.get('moved_from') else '')
                     blk.append(f'./migrate.py instance {i["id"]} {t} '
                                f'--assume-yes   '
-                               f'# {i["name"]}{proj}  {i.get("flavor", "?")}  '
+                               f'# {i["name"]}{proj}{rem}  {i.get("flavor", "?")}  '
                                f'{i["vcpus"]} vCPU  {i["ram_mb"]/1024:.0f} GB')
             if flagged:
                 n_sens += len(flagged)
@@ -617,9 +685,11 @@ def build_plan(hosts, to_patch, scope_label,
                 else:
                     for i in flagged:
                         proj = f'  ({i["project"]})' if i.get('project') else ''
+                        rem = (f'  (re-move from {i["moved_from"]})'
+                               if i.get('moved_from') else '')
                         blk.append(f'./migrate.py instance {i["id"]} {t} '
                                    f'--assume-yes   '
-                                   f'# {i["name"]}{proj}  '
+                                   f'# {i["name"]}{proj}{rem}  '
                                    f'{i.get("flavor", "?")}  '
                                    f'{i["vcpus"]} vCPU  '
                                    f'{i["ram_mb"]/1024:.0f} GB')
@@ -641,6 +711,8 @@ def build_plan(hosts, to_patch, scope_label,
         free_vcpu[h['short']] = h['cap_vcpu']
         if h['short'] in free_disk:
             free_disk[h['short']] = h['cap_disk']
+        if inst_left.get(h['short']) is not None:
+            inst_left[h['short']] = max_inst
         steps.append({'short': h['short'], 'assign': assign,
                       'unplaced': unplaced, 'lines': blk,
                       'used_gb': used_gb})
@@ -653,8 +725,13 @@ def build_plan(hosts, to_patch, scope_label,
     # steps must share a lane. Build dependency edges step ->
     # step-draining-its-landing-host; the connected components
     # ("chains") are the atomic lane units, and their count is the
-    # maximum number of concurrent-safe lanes. Parallel packing
-    # already prefers never-drained targets to maximize independence.
+    # maximum number of concurrent-safe lanes. With parallel>1 the
+    # packing restricts landings to never-drained hosts plus the
+    # step's own lane group, so chains never cross groups and the
+    # group count is achievable even when no settled landing capacity
+    # exists (fresh campaign start); intra-group future-drain landings
+    # stay legal because the drain step re-evicts what landed on it
+    # (carried), keeping the host's EMPTY promise end-to-end.
     # Caveat that stays true: during pre-copy placement holds each
     # migrating VM on source AND target, so instantaneous usage is up
     # to K lanes' in-flight VM RAM above plan numbers — swallowed by
@@ -721,10 +798,9 @@ def build_plan(hosts, to_patch, scope_label,
             names[j]: [steps[i]['short'] for i in lane]
             for j, lane in enumerate(lanes)}
     if parallel > 1 and len(chains) < parallel:
-        print(f'NOTE: migrations land on hosts that other steps drain: '
-              f'this plan has only {len(chains)} independent chain(s), '
-              f'so the maximum safe number of concurrent lanes is '
-              f'{len(chains)} (requested {parallel})'
+        print(f'NOTE: this plan has only {len(chains)} independent '
+              f'chain(s), so the maximum safe number of concurrent lanes '
+              f'is {len(chains)} (requested {parallel})'
               + (': run it as one sequential lane.' if len(chains) == 1
                  else '.'))
         print()
