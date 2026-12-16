@@ -1,0 +1,17 @@
+Hi,
+
+Due to recent security updates, we need to patch and reboot our hypervisors.
+
+The following instance(s) in your project will be affected:
+
+$instances
+
+Running instances will be rebooted.
+
+If automatic updates are enabled on an instance, the reboot may also patch the OS to a more recent kernel.
+
+This is an urgent security patch.⁠ We apologize for the inconvenience
+
+Best Regards,
+--
+NREC Team <support@nrec.no>
