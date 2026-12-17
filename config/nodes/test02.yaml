@@ -309,14 +309,24 @@ nodes:
   # furbished osl-storage-01..05
   storage-01:
     mac: b0:83:fe:cd:6a:a4
+    hostgroup: el9/legacy
+    environment: el9
   storage-02:
     mac: b0:83:fe:cd:28:f2
+    hostgroup: el9/legacy
+    environment: el9
   storage-03:
     mac: b0:83:fe:cd:19:d6
+    hostgroup: el9/legacy
+    environment: el9
   storage-04:
     mac: b0:83:fe:cd:31:a1
+    hostgroup: el9/legacy
+    environment: el9
   storage-05:
     mac: b0:83:fe:cd:5b:8d
+    hostgroup: el9/legacy
+    environment: el9
   telemetry-01:
     compute_profile: xlarge
     compute_resource: controller-03
