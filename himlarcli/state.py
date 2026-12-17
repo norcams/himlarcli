@@ -43,8 +43,8 @@ class State(Client):
         """ Connect to the sqlite database """
         db = self.get_config('state', 'db')
         self.engine = create_engine(f'sqlite:///{db}', poolclass=NullPool)
-        Base.metadata.bind = self.engine
-        DBSession = sessionmaker()
+        
+        DBSession = sessionmaker(bind=self.engine)
         self.session = DBSession()
         Base.metadata.create_all(self.engine)
         self.logger.debug("=> sqlite driver %s", self.engine.driver)
@@ -80,7 +80,7 @@ class State(Client):
         self.logger.debug('=> drop table %s', table.title())
         found_table = getattr(sys.modules[__name__], table.title())
         if not self.dry_run:
-            found_table.__table__.drop()
+            found_table.__table__.drop(self.engine)
 
 #
 # Data models
