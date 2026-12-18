@@ -1,9 +1,9 @@
 #!/bin/bash
 #
-# DESCRIPTION: Send a reminder to project owners and members about
-#              resources they are currently using in NREC. Activated
-#              by crond and will only run if this is the first weekday
-#              of the month.
+# DESCRIPTION: Send a reminder to the admin and the contact of each
+#              project about the resources it used last month, as a
+#              pdf report. Activated by crond and will only run if
+#              this is the first weekday of the month.
 #
 # AUTHOR: trondham@uio.no
 #
@@ -37,6 +37,9 @@ else
     exit 0
 fi
 
-# Run monthly reminder
+# Run monthly reminder. The period is the month that has just ended,
+# which is what report2.py reports on when given no --month.
 source /opt/himlarcli/bin/activate
-/opt/himlarcli/report.py mail --force --template /opt/himlarcli/notify/resource_report.txt --subject 'Your NREC Resources (Monthly Reminder)'
+/opt/himlarcli/report2.py mail --force \
+    --template /opt/himlarcli/notify/monthly_resource_report.txt \
+    --subject 'Your NREC Resources: $project (Monthly Reminder)'

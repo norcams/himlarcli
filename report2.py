@@ -18,6 +18,11 @@ since; both either print that count for a script to read, with
 '--list', or mail the admin and the contact of each project they pick
 out, with a listing of everything the project holds attached.
 
+The 'mail' action is the monthly reminder, one mail per project to the
+same two people, carrying the pdf report of the month that has just
+ended. It leaves out demo projects, projects that are not enabled, and
+projects that neither ran nor held anything at all in the period.
+
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
 stays free of presentation. '--format json' prints the whole report as
@@ -36,6 +41,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, partial
 from io import StringIO
+from string import Template
 
 from himlarcli import tests
 tests.is_virtual_env()
@@ -492,13 +498,16 @@ def action_project():
     # Before the project lookup, so that a misspelled group fails at
     # once rather than after the first round of api calls.
     groups = telemetry_groups() if options.telemetry is not None else []
+    period = telemetry_period() if groups else None
     project = kc.get_project_by_name(project_name=options.project)
     if not project:
         himutils.fatal(f'no project found with name {options.project}')
     # A pdf always reports the quotas: it is read away from a terminal
     # by someone who cannot ask for them again.
-    report = collect_project(project, groups, options.verbose,
-                             options.quota or bool(options.pdf))
+    report = collect_project(project, groups,
+                             verbose=options.verbose,
+                             quotas=options.quota or bool(options.pdf),
+                             period=period)
     if options.pdf:
         output_pdf(report, options.pdf)
         return
@@ -512,21 +521,31 @@ def check_period_options():
     Refuse the options that set the telemetry period when they cannot
     be acted on, before any api call is made.
 
-    They only mean anything with --telemetry, and a period is either
-    named by the calendar or given outright, not both: --month and
-    --start would otherwise have to be ranked against one another, and
-    whichever lost would be ignored in silence.
+    For the project action they only mean anything with --telemetry,
+    which the mail action always reports and so does not ask for.
     """
-    given = [name for name, value in (('--month', options.month),
-                                      ('--year', options.year),
-                                      ('--start', options.start),
-                                      ('--end', options.end))
-             if value is not None]
-    if not given:
-        return
-    if options.telemetry is None:
+    given = period_options_given()
+    if given and options.telemetry is None:
         himutils.fatal(f"the period set by {' and '.join(given)} is only "
                        'reported with --telemetry, which was not given')
+    check_period_mixing(given)
+
+def period_options_given():
+    """Which of the options that set the period the run gave."""
+    return [name for name, value in (('--month', options.month),
+                                     ('--year', options.year),
+                                     ('--start', options.start),
+                                     ('--end', options.end))
+            if value is not None]
+
+def check_period_mixing(given):
+    """
+    Refuse a period set twice over.
+
+    It is either named by the calendar or given outright, not both:
+    --month and --start would otherwise have to be ranked against one
+    another, and whichever lost would be ignored in silence.
+    """
     named = [name for name in given if name in ('--month', '--year')]
     outright = [name for name in given if name in ('--start', '--end')]
     if named and outright:
@@ -564,6 +583,41 @@ def enddate_notice(project, left):
              'enddate': project_field(project, 'enddate'),
              'days': left},
             'enddate')
+
+def action_mail():
+    """
+    Mail every project a report of the month it has just had.
+
+    One mail for each project, to its admin and its contact, carrying
+    the pdf report of the period: the project, its quotas, everything
+    it holds, and what it used while the month lasted.
+
+    Demo projects are left out, as are projects that are not enabled -
+    a project in quarantine is being told about that instead - and so
+    is any project that neither ran nor held anything at all, which
+    has nobody to remind of anything.
+    """
+    check_period_mixing(period_options_given())
+    check_template()
+    # Before a single project is collected: a host that cannot make a
+    # pdf cannot send any of these mails, and should say so at once.
+    pdf_tools()
+    period = mail_period()
+    projects = [project for project in kc.get_projects()
+                if mail_candidate(project)]
+    if not confirm_mail(len(projects)):
+        return
+    mailer, sent = None, 0
+    for project in projects:
+        report = collect_project(project, list(TELEMETRY_GROUPS),
+                                 verbose=True, quotas=True, period=period)
+        if used_nothing(report):
+            print(f'Nothing to report for {project.name}')
+            continue
+        mailer = mailer or notify_client()
+        sent += mail_report(mailer, project, report, period)
+    close_client(mailer)
+    print(f'{sent} of {len(projects)} projects were mailed')
 
 def action_quarantine():
     """
@@ -610,6 +664,95 @@ def quarantine_notice(project, since):
 # read or mail the people responsible for the project, and both attach
 # a listing of everything the project holds to the mail they send.
 #---------------------------------------------------------------------
+def mail_period():
+    """
+    The period the monthly mail reports on.
+
+    The month that has just ended, which is what a run at the start of
+    a new one wants, unless the run names a period of its own.
+    """
+    if not period_options_given():
+        options.month = 'previous'
+    return telemetry_period()
+
+def mail_candidate(project):
+    """
+    Whether the monthly mail is for this project at all.
+
+    Demo projects keep a lifetime of their own and are left out, as
+    they are everywhere else here. A project that is not enabled is in
+    quarantine or on its way out of the cloud, and the mail about that
+    is not this one.
+    """
+    if project_field(project, 'type') == 'demo':
+        return False
+    return bool(project.enabled)
+
+def confirm_mail(count):
+    """
+    Ask before mailing anyone, unless the run says not to.
+
+    --force is what a cron job passes. A dry run is not asked about,
+    since it sends nothing.
+    """
+    if options.force or options.dry_run:
+        return True
+    return himutils.confirm_action(
+        f'Send mail about (potentially) {count} projects?')
+
+def used_nothing(report):
+    """
+    Whether a project had nothing whatever in the period.
+
+    Nothing ran, so nova reports no hours for it, and it holds nothing
+    now: no instance, volume, snapshot, image or zone. A project
+    holding a volume and running nothing is not one of these - it is
+    the very case the reminder is for.
+    """
+    usage = (report.get('telemetry') or {}).get('usage') or {}
+    if any(amounts['hours'] for amounts in usage.values()):
+        return False
+    return not any(report.get(key) for key in
+                   ('instances', 'volumes', 'snapshots', 'images', 'zones'))
+
+def mail_report(mailer, project, report, period):
+    """
+    Mail one project its report of the period, with the pdf attached,
+    and say whether it went out.
+    """
+    addressed = mail_addressing(project)
+    if not addressed:
+        return False
+    mapping = mail_mapping(project, period)
+    subject = Template(options.subject).safe_substitute(mapping)
+    body = notify_body(mapping)
+    msg = Mail.create_mail_with_pdf_attachment(subject, body,
+                                               render_pdf(report),
+                                               pdf_name(project, period),
+                                               addressed['from'],
+                                               addressed['cc'])
+    mailer.send_mail(addressed['to'], msg, addressed['from'],
+                     addressed['cc'], msgid='report')
+    print_sent(addressed, subject, body)
+    return True
+
+def mail_mapping(project, period):
+    """What the subject and the body of the monthly mail can name."""
+    return {'project': project.name,
+            'period': period_phrase(*period),
+            'enddate': project_field(project, 'enddate'),
+            'admin': project_field(project, 'admin'),
+            'contact': project_field(project, 'contact')}
+
+def pdf_name(project, period):
+    """
+    The name the report is attached under: the project and the month
+    it covers. Anything a file name has no business carrying is
+    replaced, since the name comes from the project.
+    """
+    name = re.sub(r'[^A-Za-z0-9._-]', '_', project.name)
+    return f"{name}-{period[0].strftime('%Y-%m')}.pdf"
+
 def notify_found(found, days, notice):
     """
     Walk what an action found, and report the projects whose count of
@@ -660,10 +803,21 @@ def check_notify_options():
     """
     if options.list:
         return
-    if not options.template:
-        himutils.fatal("Option '--template' is required when sending mail")
     if not options.days:
         himutils.fatal("Option '--days' is required when sending mail")
+    check_template()
+
+def check_template():
+    """
+    Refuse a mail template that is not there, before the api is asked
+    for a single project.
+
+    A path that is wrong, or a template deployed to the wrong place,
+    then stops the run at once rather than after every project has
+    been collected.
+    """
+    if not options.template:
+        himutils.fatal("Option '--template' is required when sending mail")
     if not os.path.isfile(himutils.get_abs_path(options.template)):
         himutils.fatal('no mail template at '
                        f'{himutils.get_abs_path(options.template)}')
@@ -805,34 +959,56 @@ def notify_project(mailer, project, subject, mapping, msgid):
     """
     Mail the admin of one project, with a listing of everything it
     holds attached, and the contact in copy.
-
-    Under --dry-run the mail is built all the same and printed instead
-    of sent, so that what a cron job would have sent can be read
-    first.
     """
-    admin = project_field(project, 'admin')
-    if admin == 'None':
-        himutils.error(f'No admin to notify for project {project.name}')
+    addressed = mail_addressing(project, MAIL_BCC)
+    if not addressed:
         return
-    contact = project_field(project, 'contact')
-    ccaddr = contact if contact != 'None' else None
-    fromaddr = options.fromaddr or MAIL_FROM
     body = notify_body(mapping)
     msg = Mail.create_mail_with_txt_attachment(subject, body,
                                                resource_attachment(project),
                                                ATTACHMENT_NAME,
-                                               fromaddr, ccaddr, MAIL_BCC)
-    mailer.send_mail(admin, msg, fromaddr, ccaddr, MAIL_BCC, msgid=msgid)
+                                               addressed['from'],
+                                               addressed['cc'],
+                                               addressed['bcc'])
+    mailer.send_mail(addressed['to'], msg, addressed['from'],
+                     addressed['cc'], addressed['bcc'], msgid=msgid)
+    print_sent(addressed, subject, body)
+
+def mail_addressing(project, bcc=None):
+    """
+    Who a mail about one project goes to: the admin, with the contact
+    in copy where there is one.
+
+    Nobody at all when the project has no admin, which is reported:
+    there is no one to tell, and the address 'None' is not a person.
+    """
+    admin = project_field(project, 'admin')
+    if admin == 'None':
+        himutils.error(f'No admin to notify for project {project.name}')
+        return None
+    contact = project_field(project, 'contact')
+    return {'to': admin,
+            'cc': contact if contact != 'None' else None,
+            'bcc': bcc,
+            'from': options.fromaddr or MAIL_FROM}
+
+def print_sent(addressed, subject, body):
+    """
+    Say that a mail went out, or, for a dry run, print the one that
+    did not, so that what a cron job would have sent can be read
+    first.
+    """
     if not options.dry_run:
-        print(f'Spam sent to {admin}')
+        print(f"Spam sent to {addressed['to']}")
         return
-    print(f'Did NOT send spam to {admin};')
+    print(f"Did NOT send spam to {addressed['to']};")
     print(f'Subject: {subject}')
-    print(f'To: {admin}')
-    if ccaddr:
-        print(f'Cc: {ccaddr}')
-    print(f'Bcc: {MAIL_BCC}')
-    print(f'From: {fromaddr}')
+    print(f"To: {addressed['to']}")
+    if addressed['cc']:
+        print(f"Cc: {addressed['cc']}")
+    if addressed['bcc']:
+        print(f"Bcc: {addressed['bcc']}")
+    print(f"From: {addressed['from']}")
     print('---')
     print(body)
 
@@ -993,7 +1169,7 @@ def may_use_volume_type(region, project, volume_type):
 #---------------------------------------------------------------------
 # Data collection
 #---------------------------------------------------------------------
-def collect_project(project, groups, verbose, quotas):
+def collect_project(project, groups, verbose, quotas, period=None):
     """
     Collect everything the report shows for one project, as plain
     dicts and lists. Nothing here prints, so the same structure feeds
@@ -1019,8 +1195,7 @@ def collect_project(project, groups, verbose, quotas):
     else:
         report['counts'], report['dormant'] = collect_counts(project)
     if groups:
-        report['telemetry'] = collect_telemetry(project, telemetry_period(),
-                                                groups)
+        report['telemetry'] = collect_telemetry(project, period, groups)
     return report
 
 def collect_metadata(project):
@@ -2577,38 +2752,52 @@ def format_quota_value(value, divisor):
 # so the two renderings cannot drift apart in what they claim.
 #---------------------------------------------------------------------
 def output_pdf(report, path):
+    """Write the report to a pdf file."""
+    try:
+        with open(path, 'wb') as out:
+            out.write(render_pdf(report))
+    except OSError as exc:
+        himutils.fatal(f'could not write {path}: {exc}')
+    console.print(f'wrote {path}')
+
+def render_pdf(report):
     """
-    Write the report to a pdf file.
+    The report as a pdf document, in memory: written to a file by the
+    project action, attached to a mail by the mail action.
 
     The template is given a view model rather than the raw report: the
     charts are already svg, and every figure is already a string, so
     that the template only places things and no arithmetic happens in
-    jinja. weasyprint and jinja2 are imported here rather than at the
-    top of the script because a run that does not ask for a pdf should
-    not pay for loading them, and because weasyprint is the one import
-    this script has that can be missing on a host that never makes a
-    pdf.
+    jinja.
+    """
+    env, html = pdf_tools()
+    template = env.get_template(PDF_TEMPLATE)
+    # base_url lets the template reach the logo by a path relative to
+    # the repo, and weasyprint refuses to guess one.
+    return html(string=template.render(**pdf_view(report)),
+                base_url=himutils.get_abs_path('.')).write_pdf()
+
+def pdf_tools():
+    """
+    The jinja environment the template is rendered in, and the class
+    weasyprint lays it out with.
+
+    Imported here rather than at the top of the script because a run
+    that makes no pdf should not pay for loading them, and because
+    weasyprint is the one import this script has that can be missing
+    on a host that never makes one.
     """
     try:
         from jinja2 import Environment, FileSystemLoader, select_autoescape
         from weasyprint import HTML
     except ImportError as exc:
-        himutils.fatal(f'--pdf needs weasyprint, which needs the pango '
-                       f'system library and a font package: {exc}. '
+        himutils.fatal('a pdf report needs weasyprint, which needs the '
+                       f'pango system library and a font package: {exc}. '
                        'See the README.')
-
-    env = Environment(loader=FileSystemLoader(himutils.get_abs_path('.')),
-                      autoescape=select_autoescape(['html', 'j2']),
-                      trim_blocks=True, lstrip_blocks=True)
-    template = env.get_template(PDF_TEMPLATE)
-    html = template.render(**pdf_view(report))
-    # base_url lets the template reach a logo or a stylesheet by a path
-    # relative to the repo, and weasyprint refuses to guess one.
-    try:
-        HTML(string=html, base_url=himutils.get_abs_path('.')).write_pdf(path)
-    except OSError as exc:
-        himutils.fatal(f'could not write {path}: {exc}')
-    console.print(f'wrote {path}')
+    return (Environment(loader=FileSystemLoader(himutils.get_abs_path('.')),
+                        autoescape=select_autoescape(['html', 'j2']),
+                        trim_blocks=True, lstrip_blocks=True),
+            HTML)
 
 def pdf_view(report):
     """

@@ -53,8 +53,9 @@ Check a host with:
 weasyprint --info
 ```
 
-No other command needs them, so a host that never produces a PDF can leave
-them out.
+`report2.py mail` attaches the same report to the monthly reminder and needs
+them too. Nothing else does, so a host that sends no mail and produces no PDF
+can leave them out.
 
 ### Config file
 
