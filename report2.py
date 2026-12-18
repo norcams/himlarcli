@@ -35,6 +35,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, partial
+from io import StringIO
 
 from himlarcli import tests
 tests.is_virtual_env()
@@ -54,7 +55,6 @@ from himlarcli.keystone import Keystone
 from himlarcli.mail import Mail
 from himlarcli.nova import Nova
 from himlarcli.parser import Parser
-from himlarcli.printer import Printer
 from himlarcli import utils as himutils
 
 parser = Parser()
@@ -445,6 +445,11 @@ MAIL_FROM = 'support@nrec.no'
 MAIL_BCC = 'iaas-logs@usit.uio.no'
 ATTACHMENT_NAME = 'resources.txt'
 
+# How wide the attached report is written. A mail client has no width
+# to ask for, and the instances table is the widest thing the report
+# prints: narrower than this and a uuid or an address wraps.
+ATTACHMENT_WIDTH = 200
+
 # How long a project stays in quarantine before it is deleted. The
 # notifications count down to the deletion, and bin/enddate-delete.sh
 # asks for the projects that have been there this long.
@@ -454,10 +459,6 @@ QUARANTINE_DAYS = 90
 # the tag that says which day it went in.
 QUARANTINE_TAGS = ['quarantine_active', 'quarantine type: enddate']
 QUARANTINE_DATE_TAG = re.compile(r'^quarantine date: (\d\d\d\d-\d\d-\d\d)$')
-
-# Terminal colour codes, for taking them back out of text that is
-# going into a mail rather than onto a terminal.
-ANSI_CODES = re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]')
 
 def make_console():
     """
@@ -494,7 +495,10 @@ def action_project():
     project = kc.get_project_by_name(project_name=options.project)
     if not project:
         himutils.fatal(f'no project found with name {options.project}')
-    report = collect_project(project, groups)
+    # A pdf always reports the quotas: it is read away from a terminal
+    # by someone who cannot ask for them again.
+    report = collect_project(project, groups, options.verbose,
+                             options.quota or bool(options.pdf))
     if options.pdf:
         output_pdf(report, options.pdf)
         return
@@ -855,29 +859,36 @@ def resource_attachment(project):
     The listing of everything a project holds, as plain text for the
     attachment.
 
-    Rendered by the printer helpers report.py used rather than by the
-    tables above, so that the document a customer receives is the one
-    they have been receiving all along. The colour codes are taken
-    back out: the helpers emit them whenever this runs on a terminal,
-    which is how an operator sending the mail by hand would attach a
-    file full of escape codes.
+    It is the report of the project action with --verbose, and nothing
+    else: what the project has and what state it is in. No quotas and
+    no telemetry, which answer questions the reader of a notice about
+    an end date is not asking.
     """
-    # Both are read by the printer helpers: 'detail' puts the
-    # resources in tables of their own instead of counting them in the
-    # metadata, and 'admin' keeps the admin's own name from being
-    # labelled as such in a mail addressed to them.
-    options.detail = True
-    options.admin = True
-    payload = ''.join([
-        Printer.prettyprint_project_metadata(project, options, logger,
-                                             regions,
-                                             project_field(project, 'admin')),
-        Printer.prettyprint_project_zones(project, options, logger),
-        Printer.prettyprint_project_volumes(project, options, logger, regions),
-        Printer.prettyprint_project_images(project, options, logger, regions),
-        Printer.prettyprint_project_instances(project, options, logger,
-                                              regions)])
-    return ANSI_CODES.sub('', payload)
+    # The blank lines the report opens and closes with set it off
+    # from a prompt, which a file has none of.
+    return render_report(collect_project(project, [], verbose=True,
+                                         quotas=False)).strip('\n') + '\n'
+
+def render_report(report):
+    """
+    A project report as plain text, for something other than a
+    terminal to read.
+
+    Printed by the same functions the terminal output goes through, so
+    that the attachment and the report an operator reads cannot drift
+    apart, but onto a console of its own: a width of its own, since
+    there is no terminal here to take one from, and no escape codes at
+    all, since what reads this is a mail client.
+    """
+    global console  # pylint: disable=global-statement
+    terminal = console
+    console = Console(file=StringIO(), width=ATTACHMENT_WIDTH,
+                      color_system=None, highlight=False, emoji=False)
+    try:
+        output_project(report)
+        return console.file.getvalue()
+    finally:
+        console = terminal
 
 #---------------------------------------------------------------------
 # Resource listings
@@ -982,19 +993,21 @@ def may_use_volume_type(region, project, volume_type):
 #---------------------------------------------------------------------
 # Data collection
 #---------------------------------------------------------------------
-def collect_project(project, groups):
+def collect_project(project, groups, verbose, quotas):
     """
     Collect everything the report shows for one project, as plain
     dicts and lists. Nothing here prints, so the same structure feeds
-    both the rich output and --format json.
+    the rich output, --format json, the pdf and the mail attachment.
+
+    What to collect is passed in rather than read from the options,
+    since the attachment the enddate and quarantine actions send is a
+    report of its own and not the one the command line asked for.
     """
     report = {'metadata': collect_metadata(project),
               'users': collect_users(project)}
-    # A pdf always reports the quotas: it is read away from a terminal
-    # by someone who cannot ask for them again.
-    if options.quota or options.pdf:
+    if quotas:
         report['quotas'] = collect_quotas(project)
-    if options.verbose:
+    if verbose:
         report['zones'] = collect_zones(project)
         report['volumes'] = collect_volumes(project)
         report['snapshots'] = collect_snapshots(project)
