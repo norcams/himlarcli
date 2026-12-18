@@ -2,6 +2,11 @@
 desc:         'Reports for NREC. Use <action> -h for help on each action'
 actions:
   'project':  'Show one project, its metadata and the resources it runs'
+  'enddate':  'List projects and the days left until their end date, or
+               mail the admin and the contact about an end date coming up'
+  'quarantine': 'List projects in quarantine and the days they have been
+                 there, or mail the admin and the contact about the
+                 deletion that ends it'
 opt_args:
   'project':
     'sub':      ['project']
@@ -79,6 +84,38 @@ opt_args:
     'action':   'store_const'
     'const':    true
     'default':  false
+  '--days':
+    'sub':      ['enddate', 'quarantine']
+    'dest':     'days'
+    'metavar':  '<days>'
+    'action':   'append'
+    'help':     'the number of days until the end date, or since the start
+                 of the quarantine, that a project is reported for. Give it
+                 more than once for more than one count, and a negative
+                 number for a date already past. With --list it narrows the
+                 listing; without it, the projects it picks out are the
+                 ones that are mailed'
+  '--list':
+    'sub':      ['enddate', 'quarantine']
+    'dest':     'list'
+    'help':     'print the count of days and the project, one to a line,
+                 instead of mailing anyone. On its own it lists every
+                 project the action knows of'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
+  '--template':
+    'sub':      ['enddate', 'quarantine']
+    'dest':     'template'
+    'metavar':  '<file>'
+    'help':     'path to the mail template, relative to the himlarcli
+                 install. Required when mailing'
+  '--from':
+    'sub':      ['enddate', 'quarantine']
+    'dest':     'fromaddr'
+    'metavar':  '<address>'
+    'help':     'address used as From and Reply-To (default:
+                 support@nrec.no)'
   '--pdf':
     'sub':      ['project']
     'dest':     'pdf'

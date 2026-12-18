@@ -11,11 +11,20 @@ network use over a time period, drawn as charts, and can be limited to
 some of those. '--quota' adds its quotas and how much of each is in
 use; a pdf report always includes them.
 
+The 'enddate' and 'quarantine' actions are the ones the cron jobs in
+bin/ are built on. 'enddate' counts the days until a project reaches
+its end date, 'quarantine' the days a project has spent in quarantine
+since; both either print that count for a script to read, with
+'--list', or mail the admin and the contact of each project they pick
+out, with a listing of everything the project holds attached.
+
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
 stays free of presentation. '--format json' prints the whole report as
 a single json object instead, for when the output is consumed by
-something other than a terminal.
+something other than a terminal. The two notifying actions are the
+exception: what they print is read by the scripts that call them, and
+is printed plainly and unchanged from report.py.
 """
 
 import json
@@ -24,7 +33,7 @@ import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, partial
 
 from himlarcli import tests
@@ -42,8 +51,10 @@ from himlarcli.designate import Designate
 from himlarcli.glance import Glance
 from himlarcli.gnocchi import Gnocchi
 from himlarcli.keystone import Keystone
+from himlarcli.mail import Mail
 from himlarcli.nova import Nova
 from himlarcli.parser import Parser
+from himlarcli.printer import Printer
 from himlarcli import utils as himutils
 
 parser = Parser()
@@ -427,6 +438,27 @@ PIE_EDGE_COLOUR = '#b9c2cc'
 # headroom is worth more than seeing the shape of the use.
 CEILING_MAX_RATIO = 4.0
 
+# What the enddate and quarantine actions send, and to whom. The bcc
+# is the archive every notification is copied to, and the from address
+# is what --from overrides.
+MAIL_FROM = 'support@nrec.no'
+MAIL_BCC = 'iaas-logs@usit.uio.no'
+ATTACHMENT_NAME = 'resources.txt'
+
+# How long a project stays in quarantine before it is deleted. The
+# notifications count down to the deletion, and bin/enddate-delete.sh
+# asks for the projects that have been there this long.
+QUARANTINE_DAYS = 90
+
+# What marks a project as being in quarantine over its end date, and
+# the tag that says which day it went in.
+QUARANTINE_TAGS = ['quarantine_active', 'quarantine type: enddate']
+QUARANTINE_DATE_TAG = re.compile(r'^quarantine date: (\d\d\d\d-\d\d-\d\d)$')
+
+# Terminal colour codes, for taking them back out of text that is
+# going into a mail rather than onto a terminal.
+ANSI_CODES = re.compile(r'\x1b\[[0-9;?]*[a-zA-Z]')
+
 def make_console():
     """
     Build the console the report is printed on. Rich falls back to 80
@@ -497,6 +529,355 @@ def check_period_options():
         himutils.fatal('the period is set twice over, by '
                        f"{' and '.join(named)} and by "
                        f"{' and '.join(outright)}, use the one or the other")
+
+def action_enddate():
+    """
+    Report how long projects have left before their end date, or
+    notify the people responsible for one that is nearly there.
+
+    With --list the projects are printed one to a line, as the number
+    of days and then the name; bin/enddate-enter-quarantine.sh reads
+    that with awk, so the two columns stay as they have always been
+    printed. --list on its own is every project with an end date,
+    nearest first. Otherwise every project whose end date falls
+    exactly --days away is mailed the template, with a listing of
+    everything it holds attached.
+    """
+    days = notify_days()
+    check_notify_options()
+    today = midnight_today()
+    if options.list and not days:
+        for project, left in sorted(enddate_projects(today),
+                                    key=lambda found: found[1]):
+            print_countdown(left, project.name)
+        return
+    notify_found(enddate_projects(today), days, enddate_notice)
+
+def enddate_notice(project, left):
+    """What the mail about a coming end date says, and says it is."""
+    return (f'[NREC] Project "{project.name}" expires in {left} days',
+            {'project': project.name,
+             'enddate': project_field(project, 'enddate'),
+             'days': left},
+            'enddate')
+
+def action_quarantine():
+    """
+    Report the projects in quarantine and how long they have been
+    there, or notify the people responsible that one is about to be
+    deleted.
+
+    --list prints the days and the name, which is what
+    bin/enddate-delete.sh hands to awk before deleting each project in
+    turn. --list on its own is every project in quarantine; with
+    --days it is the ones that went into quarantine exactly that many
+    days ago, which is also what a notifying run mails.
+    """
+    days = notify_days()
+    check_notify_options()
+    today = midnight_today()
+    if options.list and not days:
+        for project, since in quarantine_projects(today, days):
+            print_countdown(since, project.name)
+        return
+    notify_found(quarantine_projects(today, days), days, quarantine_notice)
+
+def quarantine_notice(project, since):
+    """
+    What the mail about a coming deletion says, and says it is.
+
+    It counts down to the deletion rather than up from the start of
+    the quarantine, which is the part the reader can still act on.
+    """
+    left = QUARANTINE_DAYS - since
+    return (f'[NREC] Project "{project.name}" will be deleted in {left} days',
+            {'project': project.name,
+             'enddate': project_field(project, 'enddate'),
+             'ago': since,
+             'days': left},
+            'quarantine')
+
+#---------------------------------------------------------------------
+# End date and quarantine
+#
+# The two actions the cron jobs in bin/ are built on: one counts the
+# days to a project's end date, the other the days a project has spent
+# in quarantine since. Both either print that count for a script to
+# read or mail the people responsible for the project, and both attach
+# a listing of everything the project holds to the mail they send.
+#---------------------------------------------------------------------
+def notify_found(found, days, notice):
+    """
+    Walk what an action found, and report the projects whose count of
+    days is one of the counts asked for.
+
+    Printed for a script to read with --list, and otherwise mailed to
+    the people responsible for the project, with the mail built by the
+    action's own notice().
+    """
+    mailer = None
+    for project, count in found:
+        if count not in days:
+            continue
+        if options.list:
+            print_countdown(count, project.name)
+            continue
+        # The client is built on the first mail and not before: a run
+        # that matches nothing opens no connection at all.
+        mailer = mailer or notify_client()
+        notify_project(mailer, project, *notice(project, count))
+    close_client(mailer)
+
+def notify_days():
+    """
+    The days named by --days, as whole numbers.
+
+    A value that is not a number is refused before a single project is
+    fetched: a cron job that quietly notified nobody would be worse
+    than one that failed. A number given twice is one number, where
+    the original notified such a project twice over.
+    """
+    days = set()
+    for value in options.days or []:
+        try:
+            days.add(int(value))
+        except ValueError:
+            himutils.fatal(f"'--days {value}' is not a number of days")
+    return days
+
+def check_notify_options():
+    """
+    Refuse a run that cannot notify anyone, before the api is asked
+    for a single project.
+
+    The template is read here as well as sent, so that a path that is
+    wrong - or a template deployed to the wrong place - stops the run
+    at once rather than after every project has been collected.
+    """
+    if options.list:
+        return
+    if not options.template:
+        himutils.fatal("Option '--template' is required when sending mail")
+    if not options.days:
+        himutils.fatal("Option '--days' is required when sending mail")
+    if not os.path.isfile(himutils.get_abs_path(options.template)):
+        himutils.fatal('no mail template at '
+                       f'{himutils.get_abs_path(options.template)}')
+
+def midnight_today():
+    """
+    Today at midnight, by the local clock.
+
+    Both actions count whole days against dates that were written down
+    as dates - the end date of a project, and the day it went into
+    quarantine - so the time of day is set to the start of the day and
+    then left out of it.
+    """
+    return datetime.combine(date.today(), datetime.min.time())
+
+def print_countdown(days, name):
+    """
+    One line of a listing: the count of days, then the project.
+
+    Printed plainly and to a fixed width because the scripts in bin/
+    read these lines with awk, and because a project name is not for
+    the console to wrap.
+    """
+    print(f'{days:<4} {name}')
+
+def project_field(project, name):
+    """
+    One metadata field of a project, or the string 'None'.
+
+    The string and not nothing: it is what the mail templates print
+    for a project that has no end date, and what the report has always
+    put there.
+    """
+    return getattr(project, name, 'None')
+
+def enddate_projects(today):
+    """
+    Every project with an end date, and the days left until it.
+
+    Demo projects keep their own lifetime and are left out, and so are
+    projects already in quarantine, which the quarantine action
+    reports on instead. The cheap checks come first, so that the tag
+    lookup - one api call for each project in the cloud - is only made
+    for a project that can still match.
+    """
+    for project in kc.get_projects():
+        if project_field(project, 'type') == 'demo':
+            continue
+        enddate = project_enddate(project)
+        if not enddate:
+            continue
+        if kc.check_project_tag(project.id, 'quarantine_active'):
+            continue
+        yield project, (enddate - today).days
+
+def project_enddate(project):
+    """
+    The end date of a project, or nothing when it has none.
+
+    A date that cannot be read is reported and the project passed
+    over. The original stopped the whole run on one unreadable date,
+    which in a cron job means the projects after it are never looked
+    at.
+    """
+    value = project_field(project, 'enddate')
+    if value == 'None':
+        return None
+    try:
+        return datetime.strptime(value, '%Y-%m-%d')
+    except ValueError:
+        himutils.error(f'Unreadable enddate for project {project.name}: '
+                       f'{value}')
+        return None
+
+def quarantine_projects(today, days):
+    """
+    Every project in quarantine over its end date, and the days it has
+    been there.
+
+    Keystone does the filtering where it can: a project has to carry
+    both quarantine tags, and when days are named it has to carry the
+    date tag of one of them. A project that is still enabled has the
+    tags of a quarantine it is not in, which is worth saying out loud.
+    """
+    search = {'tags': QUARANTINE_TAGS}
+    if days:
+        search['tags_any'] = [
+            'quarantine date: '
+            f"{(today - timedelta(days=day)).strftime('%Y-%m-%d')}"
+            for day in sorted(days)]
+    for project in kc.get_projects(**search):
+        if project_field(project, 'type') == 'demo':
+            continue
+        if project.enabled:
+            himutils.warning(f'Project {project.name} has quarantine tags '
+                             'but is enabled')
+            continue
+        entered = quarantine_entered(project)
+        if not entered:
+            continue
+        yield project, (today - entered).days
+
+def quarantine_entered(project):
+    """
+    The day a project went into quarantine, read from its tags.
+
+    One tag holds it, and a project carrying none or several of them
+    is reported and passed over rather than guessed about.
+    """
+    dated = [QUARANTINE_DATE_TAG.match(tag)
+             for tag in kc.list_project_tags(project.id)]
+    dated = [match for match in dated if match]
+    if len(dated) > 1:
+        himutils.error(f'Too many quarantine dates for project '
+                       f'{project.name}')
+        return None
+    if not dated:
+        himutils.error(f'No quarantine date for project {project.name}')
+        return None
+    return datetime.strptime(dated[0].group(1), '%Y-%m-%d')
+
+def notify_client():
+    """
+    The mail client, built once for a run that has something to send.
+
+    Once, and only when the first mail is about to go out: report.py
+    built one for every project it considered - two, in the enddate
+    action - each opening an smtp connection that was never closed,
+    and it built them for a run that was only listing projects.
+    """
+    return himutils.get_client(Mail, options, logger)
+
+def close_client(mailer):
+    """Hang up, if a connection was ever opened."""
+    if mailer:
+        mailer.close()
+
+def notify_project(mailer, project, subject, mapping, msgid):
+    """
+    Mail the admin of one project, with a listing of everything it
+    holds attached, and the contact in copy.
+
+    Under --dry-run the mail is built all the same and printed instead
+    of sent, so that what a cron job would have sent can be read
+    first.
+    """
+    admin = project_field(project, 'admin')
+    if admin == 'None':
+        himutils.error(f'No admin to notify for project {project.name}')
+        return
+    contact = project_field(project, 'contact')
+    ccaddr = contact if contact != 'None' else None
+    fromaddr = options.fromaddr or MAIL_FROM
+    body = notify_body(mapping)
+    msg = Mail.create_mail_with_txt_attachment(subject, body,
+                                               resource_attachment(project),
+                                               ATTACHMENT_NAME,
+                                               fromaddr, ccaddr, MAIL_BCC)
+    mailer.send_mail(admin, msg, fromaddr, ccaddr, MAIL_BCC, msgid=msgid)
+    if not options.dry_run:
+        print(f'Spam sent to {admin}')
+        return
+    print(f'Did NOT send spam to {admin};')
+    print(f'Subject: {subject}')
+    print(f'To: {admin}')
+    if ccaddr:
+        print(f'Cc: {ccaddr}')
+    print(f'Bcc: {MAIL_BCC}')
+    print(f'From: {fromaddr}')
+    print('---')
+    print(body)
+
+def notify_body(mapping):
+    """
+    The text of the mail, from the template the run was given.
+
+    A template asking for something this action does not know is a
+    deployment mistake, and is reported as one rather than as a
+    traceback over a KeyError.
+    """
+    try:
+        body = himutils.load_template(inputfile=options.template,
+                                      mapping=mapping, log=logger)
+    except KeyError as exc:
+        himutils.fatal(f'the mail template {options.template} asks for '
+                       f'${exc.args[0]}, which this report does not provide')
+    if body is None:
+        himutils.fatal(f'could not read the mail template {options.template}')
+    return body
+
+def resource_attachment(project):
+    """
+    The listing of everything a project holds, as plain text for the
+    attachment.
+
+    Rendered by the printer helpers report.py used rather than by the
+    tables above, so that the document a customer receives is the one
+    they have been receiving all along. The colour codes are taken
+    back out: the helpers emit them whenever this runs on a terminal,
+    which is how an operator sending the mail by hand would attach a
+    file full of escape codes.
+    """
+    # Both are read by the printer helpers: 'detail' puts the
+    # resources in tables of their own instead of counting them in the
+    # metadata, and 'admin' keeps the admin's own name from being
+    # labelled as such in a mail addressed to them.
+    options.detail = True
+    options.admin = True
+    payload = ''.join([
+        Printer.prettyprint_project_metadata(project, options, logger,
+                                             regions,
+                                             project_field(project, 'admin')),
+        Printer.prettyprint_project_zones(project, options, logger),
+        Printer.prettyprint_project_volumes(project, options, logger, regions),
+        Printer.prettyprint_project_images(project, options, logger, regions),
+        Printer.prettyprint_project_instances(project, options, logger,
+                                              regions)])
+    return ANSI_CODES.sub('', payload)
 
 #---------------------------------------------------------------------
 # Resource listings
