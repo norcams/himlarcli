@@ -11,6 +11,11 @@ network use over a time period, drawn as charts, and can be limited to
 some of those. '--quota' adds its quotas and how much of each is in
 use; a pdf report always includes them.
 
+The 'list' action reports every project the same way, narrowed by
+'--type', and 'resources' reports every project as one flat row of
+figures instead - what it holds and what that comes to in compute and
+storage - as a table, as json, or as csv for a spreadsheet.
+
 The 'enddate' and 'quarantine' actions are the ones the cron jobs in
 bin/ are built on. 'enddate' counts the days until a project reaches
 its end date, 'quarantine' the days a project has spent in quarantine
@@ -32,6 +37,7 @@ exception: what they print is read by the scripts that call them, and
 is printed plainly and unchanged from report.py.
 """
 
+import csv
 import json
 import math
 import os
@@ -134,6 +140,29 @@ QUOTA_FIELDS = (('instances', 'Instances', 1),
                 ('gigabytes_mass-storage-ssd', 'SSD storage (GiB)', 1),
                 ('volumes', 'Volumes', 1),
                 ('snapshots', 'Snapshots', 1))
+
+# The volume type the report counts separately, since it is the one
+# NREC charges for separately.
+SSD_VOLUME_TYPE = 'mass-storage-ssd'
+
+# The figures the resources action reports for every region, as
+# key -> the end of the column name it is written under. The region is
+# the start of that name: osl_num_instances, bgo_volume_ssd_gb.
+RESOURCE_COLUMNS = (('instances', 'num_instances'),
+                    ('volumes', 'num_volumes'),
+                    ('snapshots', 'num_snapshots'),
+                    ('images', 'num_images'),
+                    ('ram_mb', 'instance_ram_mb'),
+                    ('disk_gb', 'instance_disk_gb'),
+                    ('vcpus', 'instance_vcpus'),
+                    ('hdd_gb', 'volume_hdd_gb'),
+                    ('ssd_gb', 'volume_ssd_gb'))
+
+# The columns of the resources table, after the project and its type.
+# The figures under them are every region added together.
+RESOURCE_TOTALS_HEADERS = ('USERS', 'ZONES', 'INSTANCES', 'VCPUS',
+                           'MEMORY (GiB)', 'EPHEMERAL (GiB)', 'VOLUMES',
+                           'SNAPSHOTS', 'VOLUME (GiB)', 'IMAGES')
 
 # Quotas that belong to a volume type, as quota key -> type name.
 # Cinder reports one of these for every project whether or not it may
@@ -552,6 +581,137 @@ def check_period_mixing(given):
         himutils.fatal('the period is set twice over, by '
                        f"{' and '.join(named)} and by "
                        f"{' and '.join(outright)}, use the one or the other")
+
+def action_list():
+    """
+    Report every project the same way the project action reports one.
+
+    --verbose lists every resource of every project, which is a great
+    deal of output; without it each project is its metadata and a
+    count of what it holds per region. --type narrows the listing to
+    one kind of project.
+    """
+    if options.format == 'csv':
+        himutils.fatal('csv cannot represent a nested project report, use '
+                       '--format json, or the resources action for a table')
+    projects = listed_projects()
+    reports = []
+    for project in projects:
+        report = collect_project(project, [], verbose=options.verbose,
+                                 quotas=options.quota)
+        # Printed as it goes for a reader, since a listing of every
+        # project takes a while to collect; collected in full for
+        # json, which is one array and not a stream of objects.
+        if options.format == 'json':
+            reports.append(report)
+        else:
+            output_project(report)
+    if options.format == 'json':
+        print(json.dumps(reports, indent=2))
+        return
+    console.print(f'{len(projects)} project(s)')
+
+def action_resources():
+    """
+    Report what every project holds as one row of figures each: who is
+    in it, how many of each resource it has, and what they come to in
+    compute and storage.
+
+    The row is the point of the action, so it is the same row in every
+    format: a table of the totals to read on a terminal, and the
+    figures region by region in json and csv.
+    """
+    rows = [resource_row(project) for project in listed_projects()]
+    if options.format == 'csv':
+        output_csv(rows)
+        return
+    if options.format == 'json':
+        print(json.dumps(rows, indent=2))
+        return
+    output_resource_rows(rows)
+
+def listed_projects():
+    """The projects an action reports on, narrowed by --type."""
+    search = {} if options.type == 'all' else {'type': options.type}
+    return kc.get_projects(**search)
+
+def resource_row(project):
+    """
+    One project as a flat row of figures.
+
+    Flat because the row is a line of a table or of a csv file: the
+    region a figure belongs to is part of the name of the column, not
+    a level of its own.
+    """
+    metadata = collect_metadata(project)
+    users = collect_users(project)
+    held = collect_holdings(project)
+    row = {'project_name': metadata['name'],
+           'project_id': metadata['id'],
+           'project_type': metadata['type'],
+           'project_org': metadata['org'],
+           'project_admin': metadata['admin'],
+           'project_contact': metadata['contact'],
+           'project_created': metadata['created'],
+           'project_enddate': metadata['enddate'],
+           'project_description': metadata['description'],
+           'num_users': len(users.get('user') or []),
+           'num_superusers': len(users.get('superuser') or []),
+           'num_object_users': len(users.get('object') or []),
+           'num_zones': held['zones']}
+    for key, column in RESOURCE_COLUMNS:
+        for region, found in sorted(held['regions'].items()):
+            row[f'{region}_{column}'] = found[key]
+    return row
+
+def collect_holdings(project):
+    """
+    Everything the project holds, region by region, in one round of
+    requests.
+
+    The listings are kept rather than counted and dropped, since the
+    resources action reports what the instances come to in cpu and
+    memory and what the volumes come to in storage, which only the
+    resources themselves can say.
+    """
+    used = sorted(regions)
+    designate_client()
+    prewarm(used, cinder_client, glance_client, nova_client)
+    jobs = [partial(list_zones, project)]
+    for region in used:
+        jobs += [partial(list_instances, region, project),
+                 partial(list_volumes, region, project, True),
+                 partial(list_snapshots, region, project),
+                 partial(list_images, region, project)]
+    found = iter(in_parallel(jobs))
+    return {'zones': len(next(found)),
+            'regions': {region: region_holdings(next(found), next(found),
+                                                next(found), next(found))
+                        for region in used}}
+
+def region_holdings(instances, volumes, snapshots, images):
+    """
+    What one region's resources come to: how many of each, and how
+    much compute and storage they add up to.
+
+    The flavor of an instance that has lost its flavor counts as
+    nothing rather than stopping the run, which is the one thing a
+    report over every project in the cloud must not do.
+    """
+    return {'instances': len(instances),
+            'vcpus': sum(int(instance.flavor.get('vcpus') or 0)
+                         for instance in instances),
+            'ram_mb': sum(int(instance.flavor.get('ram') or 0)
+                          for instance in instances),
+            'disk_gb': sum(int(instance.flavor.get('disk') or 0)
+                           for instance in instances),
+            'volumes': len(volumes),
+            'hdd_gb': sum(volume.size for volume in volumes
+                          if volume.volume_type != SSD_VOLUME_TYPE),
+            'ssd_gb': sum(volume.size for volume in volumes
+                          if volume.volume_type == SSD_VOLUME_TYPE),
+            'snapshots': len(snapshots),
+            'images': len(images)}
 
 def action_enddate():
     """
@@ -2072,6 +2232,64 @@ def cell_style(kind, name, value):
     if name == 'status' and value in DORMANT_STATES.get(kind, ()):
         return TONE_STYLES['warn']
     return None
+
+def output_resource_rows(rows):
+    """
+    Print the resource rows as a table, one project to a line, with
+    the regions added up.
+
+    Added up because a line is read across: the figures region by
+    region are what json and csv are for, and are said to be.
+    """
+    table = Table(box=box.SIMPLE_HEAD, header_style='bold magenta',
+                  pad_edge=False, show_edge=False,
+                  caption=('the same figures region by region, and the ssd '
+                           'share of the volumes, are in --format json '
+                           'and csv'),
+                  caption_justify='left')
+    table.add_column('PROJECT', justify='left')
+    table.add_column('TYPE', justify='left')
+    for title in RESOURCE_TOTALS_HEADERS:
+        table.add_column(title, justify='right')
+    for row in rows:
+        table.add_row(row['project_name'], row['project_type'],
+                      *resource_totals(row))
+    console.print()
+    console.print(table)
+    console.print(f'{len(rows)} project(s)')
+
+def resource_totals(row):
+    """
+    One project's figures with its regions added together, as the
+    strings the table prints.
+    """
+    summed = {key: sum(value for name, value in row.items()
+                       if name.endswith(f'_{column}'))
+              for key, column in RESOURCE_COLUMNS}
+    return [f"{row['num_users']}",
+            f"{row['num_zones']}",
+            f"{summed['instances']}",
+            f"{summed['vcpus']}",
+            f"{summed['ram_mb'] / 1024:.0f}",
+            f"{summed['disk_gb']}",
+            f"{summed['volumes']}",
+            f"{summed['snapshots']}",
+            f"{summed['hdd_gb'] + summed['ssd_gb']}",
+            f"{summed['images']}"]
+
+def output_csv(rows):
+    """
+    Write the resource rows as csv, for a spreadsheet to read.
+
+    Every row has the same keys, so the first one names the columns.
+    """
+    if not rows:
+        return
+    writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]),
+                            dialect='unix')
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
 
 def output_telemetry(telemetry):
     """
