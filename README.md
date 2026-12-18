@@ -29,6 +29,7 @@ Packages need to install (tested on AlmaLinux):
 
 * openldap-devel
 * python3.11-devel
+* pango and dejavu-sans-fonts (only for `report2.py --pdf`)
 
 ### Ubuntu 22.04 and Python 3.11
 
@@ -38,6 +39,23 @@ Packages needed to install:
 * libldap-dev
 * libsasl2-dev
 * build-essential
+* libpango-1.0-0, libpangoft2-1.0-0 and fonts-dejavu-core (only for
+  `report2.py --pdf`)
+
+### PDF reports
+
+`report2.py project <name> --pdf <file>` renders the report with WeasyPrint,
+which needs the Pango system library (1.44 or newer) and a font package. Both
+are listed above; `pip install -r requirements.txt` does not provide them.
+Check a host with:
+
+``` bash
+weasyprint --info
+```
+
+`report2.py mail` attaches the same report to the monthly reminder and needs
+them too. Nothing else does, so a host that sends no mail and produces no PDF
+can leave them out.
 
 ### Config file
 

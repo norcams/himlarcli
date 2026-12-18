@@ -1,0 +1,32 @@
+Dear NREC user,
+
+This is a monthly reminder about the resources used by your NREC
+project:
+
+  $project
+
+You receive this mail as the administrator or the technical contact of
+the project. The attached report describes the project, its quotas,
+the resources it holds, and how much of them it used in the period:
+
+  $period
+
+The purpose of this reminder is to ensure that resources such as
+virtual machines and volumes are not forgotten. Please review the
+report, and in particular any resource it lists as idle. If some of
+the resources are no longer needed, or there are adjustments needed
+for the project, please consider the following:
+
+* Delete resources that are no longer needed
+* Contact support@nrec.no to adjust the quotas of the project
+* Contact support@nrec.no to delete the project
+* Contact support@nrec.no for project membership changes
+
+For more details about NREC and contact information, please visit:
+https://docs.nrec.no/
+
+Don't hesitate to contact support@nrec.no if you have questions!
+
+Best Regards,
+--
+NREC Team <support@nrec.no>
