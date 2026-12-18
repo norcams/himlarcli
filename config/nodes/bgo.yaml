@@ -1088,21 +1088,21 @@ nodes:
     mac: 34:48:ed:f9:58:b2
     hostgroup: 16
   storage-v3d-69:
-    mac: 
+    mac: d0:46:0c:71:38:56
     environment: zed
     hostgroup: "el8/uefi"
     host_parameters_attributes:
       - name:           'installdevice'
         value:          'nvme0n1'
   storage-v3d-70:
-    mac: 
+    mac: d0:46:0c:71:3f:4e
     environment: yoga
     hostgroup: "el8/uefi"
     host_parameters_attributes:
       - name:           'installdevice'
         value:          'nvme0n1'
   storage-v3d-71:
-    mac: 
+    mac: 10:98:19:9b:57:d5
     environment: yoga
     hostgroup: "el8/uefi"
     host_parameters_attributes:
