@@ -12,9 +12,11 @@ some of those. '--quota' adds its quotas and how much of each is in
 use; a pdf report always includes them.
 
 The 'list' action reports every project the same way, narrowed by
-'--type', and 'resources' reports every project as one flat row of
-figures instead - what it holds and what that comes to in compute and
-storage - as a table, as json, or as csv for a spreadsheet.
+'--type', and 'user' reports the projects one user is in, saying of
+each whether they run it or are merely a member. 'resources' reports
+every project as one flat row of figures instead - what it holds and
+what that comes to in compute and storage - as a table, as json, or
+as csv for a spreadsheet.
 
 The 'enddate' and 'quarantine' actions are the ones the cron jobs in
 bin/ are built on. 'enddate' counts the days until a project reaches
@@ -520,9 +522,7 @@ def action_project():
     leave a half written table behind, and so that the json output is
     one object rather than a stream of fragments.
     """
-    if options.format == 'csv':
-        himutils.fatal('csv cannot represent a nested project report, '
-                       'use --format json')
+    check_nested_format()
     check_period_options()
     # Before the project lookup, so that a misspelled group fails at
     # once rather than after the first round of api calls.
@@ -591,25 +591,27 @@ def action_list():
     count of what it holds per region. --type narrows the listing to
     one kind of project.
     """
-    if options.format == 'csv':
-        himutils.fatal('csv cannot represent a nested project report, use '
-                       '--format json, or the resources action for a table')
-    projects = listed_projects()
-    reports = []
-    for project in projects:
-        report = collect_project(project, [], verbose=options.verbose,
-                                 quotas=options.quota)
-        # Printed as it goes for a reader, since a listing of every
-        # project takes a while to collect; collected in full for
-        # json, which is one array and not a stream of objects.
-        if options.format == 'json':
-            reports.append(report)
-        else:
-            output_project(report)
-    if options.format == 'json':
-        print(json.dumps(reports, indent=2))
-        return
-    console.print(f'{len(projects)} project(s)')
+    check_nested_format()
+    output_project_reports(listed_projects())
+
+def action_user():
+    """
+    Report the projects one user is in, the way the project action
+    reports one of them.
+
+    --admin narrows the listing to the projects the user runs rather
+    than is merely a member of. Without it every project says which of
+    the two it is, since that is the question being asked of a user.
+    """
+    check_nested_format()
+    if not kc.is_valid_user(email=options.user, domain=options.domain):
+        himutils.fatal(f'{options.user} is not a valid user, check the '
+                       'spelling and the case')
+    found = kc.get_user_objects(email=options.user, domain=options.domain)
+    projects = [project for project in found['projects'] or []
+                if not options.admin
+                or getattr(project, 'admin', None) == options.user]
+    output_project_reports(projects, options.user)
 
 def action_resources():
     """
@@ -629,6 +631,42 @@ def action_resources():
         print(json.dumps(rows, indent=2))
         return
     output_resource_rows(rows)
+
+def check_nested_format():
+    """Refuse csv for a report that is not a table of anything."""
+    if options.format == 'csv':
+        himutils.fatal('csv cannot represent a nested project report, use '
+                       '--format json, or the resources action for a table')
+
+def output_project_reports(projects, user=None):
+    """
+    Report a list of projects, one after another.
+
+    Printed as it goes, since a listing of many projects takes a while
+    to collect and a reader should not have to wait for the last of
+    them; collected in full for json, which is one array and not a
+    stream of objects.
+
+    Given a user, each project also says what that user is to it.
+    """
+    reports = []
+    for project in projects:
+        report = collect_project(project, [], verbose=options.verbose,
+                                 quotas=options.quota)
+        if user:
+            report['metadata']['membership'] = membership(project, user)
+        if options.format == 'json':
+            reports.append(report)
+        else:
+            output_project(report)
+    if options.format == 'json':
+        print(json.dumps(reports, indent=2))
+        return
+    console.print(f'{len(projects)} project(s)')
+
+def membership(project, email):
+    """What a user is to a project: the admin of it, or a member."""
+    return 'admin' if getattr(project, 'admin', None) == email else 'member'
 
 def listed_projects():
     """The projects an action reports on, narrowed by --type."""
@@ -2079,9 +2117,12 @@ def output_header(metadata):
     """
     Print the project name as a rule across the terminal. A disabled
     project is called out, since every other line of the report looks
-    the same whether the project is usable or not.
+    the same whether the project is usable or not, and so is what the
+    user a listing was asked about is to this project.
     """
     name = Text(metadata['name'], style='bold white')
+    if metadata.get('membership'):
+        name.append(f"  ({metadata['membership']})", style='dim')
     if not metadata['enabled']:
         name.append('  DISABLED', style='bold red')
     console.print()

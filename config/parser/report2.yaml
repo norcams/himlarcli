@@ -3,6 +3,8 @@ desc:         'Reports for NREC. Use <action> -h for help on each action'
 actions:
   'project':  'Show one project, its metadata and the resources it runs'
   'list':     'Show every project the way the project action shows one'
+  'user':     'Show the projects one user is in, the way the project action
+               shows one'
   'resources': 'Show what every project holds as one row of figures each,
                 for a terminal, for json or for a spreadsheet'
   'enddate':  'List projects and the days left until their end date, or
@@ -17,6 +19,10 @@ opt_args:
     'sub':      ['project']
     'help':     'name of the project to report on'
     'metavar':  '<project>'
+  'user':
+    'sub':      ['user']
+    'help':     'email address of the user to report on'
+    'metavar':  '<user>'
   '--domain':
     'dest':     'domain'
     'help':     'openstack domain to use'
@@ -82,8 +88,17 @@ opt_args:
     'help':     'report only the projects of this type. The default is every
                  type'
     'weight':   80
+  '--admin':
+    'sub':      ['user']
+    'dest':     'admin'
+    'help':     'report only the projects the user is the admin of, and not
+                 the ones they are merely a member of'
+    'action':   'store_const'
+    'const':    true
+    'default':  false
+    'weight':   80
   '--verbose':
-    'sub':      ['project', 'list']
+    'sub':      ['project', 'list', 'user']
     'alias':    '-v'
     'dest':     'verbose'
     'help':     'list every zone, volume, image and instance of a project,
@@ -92,7 +107,7 @@ opt_args:
     'const':    true
     'default':  false
   '--quota':
-    'sub':      ['project', 'list']
+    'sub':      ['project', 'list', 'user']
     'alias':    '-q'
     'dest':     'quota'
     'help':     'report the quotas of the project and how much of each is
