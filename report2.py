@@ -201,9 +201,29 @@ TELEMETRY_DAYS = 30
 # therefore --format json, does not depend on how wide the window is.
 TELEMETRY_BUCKETS = 120
 
-# The months --month takes, in order. A value is matched on its first
-# three letters, which is enough to tell every month from every other,
-# so that 'sep', 'september' and 'September' all name the same month.
+# How long one telemetry request may take, as the (connect, read)
+# seconds requests takes. himlarcli sets no timeout at all, which
+# leaves a region whose metric api cannot be reached from here to the
+# kernel: it spends over two minutes on syn retries before the request
+# fails, once per request, and a report of two regions then takes
+# minutes to say nothing about one of them. Connecting is quick or not
+# at all; reading is patient, since the server aggregates every
+# resource of the project before it answers.
+TELEMETRY_TIMEOUT = (5, 120)
+
+# The gnocchi answers that mean 'asked, and there is nothing': a
+# metric or a resource type the region does not keep. 'memory.usage'
+# is the everyday one - it is only there where the guest reports it -
+# and a chart with nothing in it is the right report of that.
+#
+# Any other failure means the region was never asked: a connection
+# refused or timed out, a server that broke, a token it would not
+# take. The charts are then drawn from the regions that did answer,
+# and the report has to say which region is missing from them rather
+# than leave a project to read a half report as the whole of its use.
+TELEMETRY_ANSWERED = (gnocchi_exceptions.NotFound,
+                      gnocchi_exceptions.BadRequest)
+
 # The states a resource can be in where it holds its quota without
 # doing anything with it: an instance that is not running is still
 # counted against cores and ram, and a volume attached to nothing
@@ -244,6 +264,9 @@ QUOTA_NEARLY_FULL = 0.9
 # zero is a measurement, and this is the absence of one.
 NO_FIGURE = '\u2013'
 
+# The months --month takes, in order. A value is matched on its first
+# three letters, which is enough to tell every month from every other,
+# so that 'sep', 'september' and 'September' all name the same month.
 MONTH_NAMES = ('january', 'february', 'march', 'april', 'may', 'june',
                'july', 'august', 'september', 'october', 'november',
                'december')
@@ -1778,6 +1801,10 @@ def collect_telemetry(project, period, groups):
         # back out of the two strings above.
         'period': period_phrase(start, end),
         'groups': groups,
+        # The regions the charts below are missing, filled in once the
+        # series have been asked for. Named here so that every report
+        # has the key, whether or not anything was asked of gnocchi.
+        'unreachable': {},
         'instances': len(instances),
         'allocated_vcpus': sum(int(instance.flavor.get('vcpus') or 0)
                                for _region, instance in instances),
@@ -1801,10 +1828,25 @@ def collect_telemetry(project, period, groups):
     if not instances:
         return telemetry
     keys = [key for group in groups for key in GROUP_SERIES[group]]
-    fetched = fetch_all_series(project, instances, period, keys)
+    fetched, unreachable = fetch_all_series(project, instances, period, keys)
+    telemetry['unreachable'] = unreachable
     for key in keys:
         telemetry[key] = collect_series(period, key, fetched[key])
     return telemetry
+
+def telemetry_warnings(telemetry):
+    """
+    What the charts are missing, as a sentence per region.
+
+    A region that could not be asked is not a region with nothing to
+    report: the charts are drawn from whatever did answer, and the
+    counts under them are of the instances that did, so the report
+    says which region is missing rather than let a part of the use be
+    read as the whole of it.
+    """
+    return [f'telemetry could not be collected in {region}: {reason}'
+            for region, reason in sorted((telemetry.get('unreachable')
+                                          or {}).items())]
 
 def collect_usage(project, period):
     """
@@ -1878,8 +1920,9 @@ def usage_note(usage):
 
 def fetch_all_series(project, instances, period, keys):
     """
-    Fetch every series the report needs, as {series key: [(instance id,
-    rows)]} with one entry per resource that answered.
+    Fetch every series the report needs, as ({series key: [(instance
+    id, rows)]}, {region: what went wrong}) with one entry per resource
+    that answered and one per region that could not be asked.
 
     One request per metric and region, all of them asked for at once.
     Each request stands on its own - gnocchi is asked about one metric
@@ -1894,14 +1937,19 @@ def fetch_all_series(project, instances, period, keys):
     for key in keys:
         resource_type, metric, aggregation, _unit, _convert = SERIES[key]
         for region, instance_ids in by_region:
-            labels.append(key)
+            labels.append((key, region))
             jobs.append(partial(fetch_series, region, resource_type, metric,
                                 aggregation, period, project.id,
                                 instance_ids))
     fetched = {key: [] for key in keys}
-    for key, found in zip(labels, in_parallel(jobs)):
+    unreachable = {}
+    for (key, region), (found, failure) in zip(labels, in_parallel(jobs)):
         fetched[key] += found
-    return fetched
+        # Every request to a region that cannot be reached fails the
+        # same way, so the first reason stands for all of them.
+        if failure:
+            unreachable.setdefault(region, failure)
+    return fetched, unreachable
 
 def collect_series(period, key, fetched):
     """
@@ -1969,7 +2017,9 @@ def fetch_series(region, resource_type, metric, aggregation, period,
                  project_id, instance_ids):
     """
     Fetch one metric for every resource of one type that belongs to the
-    project, as [(instance id, rows)] with one entry per resource.
+    project, as ([(instance id, rows)], what went wrong) with one entry
+    per resource and nothing the second way round when the region
+    answered - with measures or with none of them.
 
     This is one request per metric and region. Gnocchi finds the
     project's resources itself - project_id is a built-in attribute of
@@ -1997,10 +2047,16 @@ def fetch_series(region, resource_type, metric, aggregation, period,
             groupby=[attribute],
             start=start,
             stop=end)
-    except gnocchi_exceptions.ClientException as exc:
+    except TELEMETRY_ANSWERED as exc:
         logger.debug(f'=> no {metric} {aggregation} for {resource_type} '
                      f'in {region}: {exc}')
-        return []
+        return [], None
+    except gnocchi_exceptions.ClientException as exc:
+        # Logged as a warning, not debug: this one reaches logs/ on an
+        # ordinary run, which is where a cron job is read from.
+        logger.warning('=> could not get %s %s for %s in %s: %s',
+                       metric, aggregation, resource_type, region, exc)
+        return [], str(exc)
     found = []
     for group in groups:
         instance_id = (group.get('group') or {}).get(attribute)
@@ -2011,7 +2067,7 @@ def fetch_series(region, resource_type, metric, aggregation, period,
         for rows in leaf_series((group.get('measures') or {}).get('measures')):
             found.append((instance_id, rows))
     logger.debug(f'=> {len(found)} {metric} series in {region}')
-    return found
+    return found, None
 
 def leaf_series(measures):
     """
@@ -2342,6 +2398,10 @@ def output_telemetry(telemetry):
     header.append(f"{telemetry['start']} to {telemetry['end']} UTC, "
                   f"{telemetry['instances']} instance(s)", style='dim')
     console.print(header)
+    # Above everything they qualify: the charts and the counts under
+    # them are of the regions that answered, and not of the project.
+    for warning in telemetry_warnings(telemetry):
+        console.print(Text(f'  {warning}', style=TONE_STYLES['warn']))
     # Before the instances are counted: a project that runs nothing
     # now may have run something during the period.
     output_usage(telemetry.get('usage') or {})
@@ -3085,6 +3145,7 @@ def pdf_view(report):
             'quotas': quotas,
             'tables': tables,
             'telemetry': report.get('telemetry'),
+            'warnings': telemetry_warnings(telemetry),
             'charts': charts,
             'instances': instances,
             'usage': usage,
@@ -3642,8 +3703,21 @@ def nova_client(region):
 
 @lru_cache(maxsize=None)
 def gnocchi_client(region):
-    """One gnocchi client per region, built on demand and reused."""
-    return himutils.get_client(Gnocchi, options, logger, region)
+    """
+    One gnocchi client per region, built on demand and reused, and
+    given a timeout.
+
+    The timeout is set here rather than in himlarcli because telemetry
+    is the only thing that asks a region a question it cannot answer
+    from its own side of the cloud: gnocchi is reached at the region's
+    own metric api, which may not be open from the host the report
+    runs on, where keystone and the rest are reached through one
+    endpoint each. A keystoneauth session hands its timeout straight
+    to requests, which reads a pair as (connect, read).
+    """
+    client = himutils.get_client(Gnocchi, options, logger, region)
+    client.sess.timeout = TELEMETRY_TIMEOUT
+    return client
 
 @lru_cache(maxsize=None)
 def project_instances(region, project_id):
