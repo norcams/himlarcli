@@ -109,6 +109,37 @@ class Mail(Client):
             msg['Cc'] = cc
         return msg
 
+    @staticmethod
+    def create_mail_with_pdf_attachment(subject, body, attachment_payload, attachment_name, fromaddr, cc=None, bcc=None):
+        """
+        Construct an email with a pdf attachment.
+        version: 2026-12
+
+        :param subject: The mail subject
+        :param body: The mail body
+        :param attachment_payload: The pdf document, as bytes
+        :param attachment_name: Name of the attachment
+        :param fromaddr: Address used as From and Reply-To
+        :param cc: Optional Cc address
+        :param bcc: Optional Bcc address
+        :return: returns the mail message
+        """
+        msg = MIMEMultipart('mixed')
+        msg.attach(MIMEText(body, 'plain', 'utf-8'))
+
+        attachment = MIMEBase('application', 'pdf')
+        attachment.set_payload(attachment_payload)
+        encoders.encode_base64(attachment)
+        attachment.add_header('Content-Disposition', 'attachment', filename=attachment_name)
+        msg.attach(attachment)
+
+        msg['Subject'] = subject
+        msg['From'] = fromaddr
+        msg['Reply-To'] = fromaddr
+        if cc:
+            msg['Cc'] = cc
+        return msg
+
     def mail_instance_owner(self, instances, body, subject, admin=False, options=['status']):
         if not self.ksclient:
             self.logger.error('=> notify aborted: unable to find keystone client')

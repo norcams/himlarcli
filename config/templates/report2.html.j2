@@ -1,0 +1,473 @@
+{# Layout of the pdf report. Given a view model by output_pdf(): every
+   figure here is already a string, and every heading already carries
+   its number and anchor, so that no arithmetic happens in the template
+   and the pdf cannot disagree with the terminal. #}
+{% macro head(level, entry) %}
+<h{{ level }} id="{{ entry.anchor }}"><span class="num">{{ entry.number }}</span> {{ entry.title }}</h{{ level }}>
+{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ headline.title }}</title>
+<style>
+  @page {
+    size: A4;
+    margin: 18mm 15mm 16mm 15mm;
+    @top-left { content: "{{ metadata.name }}"; font: 8pt "DejaVu Sans"; color: #777; }
+{% if mark %}
+    /* The mark runs in the header of every page but the front one,
+       which carries the whole logo beside the title already. A
+       background and not content, since a margin box draws a url at
+       whatever size the file gives, and this one gives some 50mm.
+       The box is the full height of the header band so that the mark
+       sits on the same line as the project name opposite it. */
+    @top-right { content: ""; width: 16mm; height: 100%;
+                 background: url("{{ mark }}") no-repeat right center;
+                 background-size: auto 10mm; }
+{% else %}
+    @top-right { content: "NREC project report"; font: 8pt "DejaVu Sans"; color: #777; }
+{% endif %}
+    @bottom-right { content: counter(page) " / " counter(pages); font: 8pt "DejaVu Sans"; color: #777; }
+    @bottom-left { content: "Generated {{ generated }} UTC"; font: 8pt "DejaVu Sans"; color: #777; }
+  }
+{% if mark %}
+  /* One cloud above another is a doubled logo and not a design, so
+     the front page is left to the logo beside its title. */
+  @page :first { @top-right { background: none; } }
+{% endif %}
+  body { font: 9.5pt/1.45 "DejaVu Sans", sans-serif; color: #222; }
+  h1 { font-size: 19pt; margin: 0 0 1.5mm 0; }
+  /* The logo, set against the title rather than above it, so that the
+     front page opens with one band and not two. It floats, so that a
+     long title wraps beside it instead of under it, and the contents
+     below clear it. */
+  img.logo { float: right; height: 17mm; margin: 0 0 4mm 6mm; }
+  /* The line under the title, saying what the report covers. Set
+     apart from the description below it, which is the project's own
+     words and not the report's. */
+  p.covers { margin: 0 0 2.5mm 0; font-size: 10pt; color: #555; }
+  /* A numbered section heading. Each section opens a page, so the
+     heading needs no space above it. */
+  h2 { font-size: 14pt; margin: 0 0 3mm 0; padding-bottom: 1mm;
+       border-bottom: 0.4pt solid #bbb; break-after: avoid; }
+  h3 { font-size: 11pt; margin: 7mm 0 2mm 0; padding-bottom: 0.8mm;
+       border-bottom: 0.2pt solid #ddd; break-after: avoid; }
+  h2 + h3 { margin-top: 1mm; }
+  h4 { font-size: 9.5pt; margin: 3mm 0 1mm 0; break-after: avoid; }
+  h3 .metric { font-weight: normal; color: #777; font-size: 8pt; }
+  /* The number of a heading, set apart from its title so that a
+     heading reads as a title first and a number second. */
+  .num { color: #888; font-weight: normal; }
+  /* break-after keeps a heading and its line of context with what they
+     introduce, instead of being left behind at the foot of a page. */
+  p.desc { margin: 0 0 3mm 0; color: #444; break-after: avoid; }
+
+  /* Table of contents. The page numbers are not written here: each
+     entry links to its heading and target-counter() fills in the page
+     the heading ended up on, so the contents cannot go stale. */
+  nav.toc { clear: both; margin-top: 12mm; }
+  nav.toc h2 { font-size: 11.5pt; }
+  nav.toc ul { list-style: none; margin: 0; padding: 0; }
+  nav.toc li { margin: 1.2mm 0; font-weight: bold; }
+  nav.toc li.part { margin: 0.6mm 0 0.6mm 6mm; font-size: 8.5pt;
+                    font-weight: normal; color: #444; }
+  nav.toc a { color: inherit; text-decoration: none; }
+  nav.toc a::after { content: leader('.') target-counter(attr(href), page);
+                     color: #999; font-weight: normal; }
+  nav.toc .num { display: inline-block; min-width: 5mm; }
+  nav.toc li.part .num { min-width: 7mm; }
+
+  /* One section to a page, so that the page numbers in the contents
+     point at a section start and not into the middle of one. The
+     first section follows the title straight on when there are no
+     contents, rather than leaving a page with a title alone on it. */
+  section.level1 { break-before: page; clear: both; }
+  section.level1.opening { break-before: auto; margin-top: 8mm; }
+
+  /* The strip of facts across the head of the key information: the
+     few things a reader wants before any other. A fixed table so that
+     the cells are the same width whatever is in them. */
+  table.facts { width: 100%; table-layout: fixed; border-collapse: collapse;
+                margin: 0 0 6mm 0; break-inside: avoid; }
+  table.facts td { vertical-align: top; padding: 1.6mm 3mm 1.6mm 0;
+                   border-top: 0.6pt solid #1864ab;
+                   border-bottom: 0.2pt solid #ddd; }
+  table.facts p { margin: 0; }
+  table.facts p.label { font-size: 7pt; letter-spacing: 0.4pt;
+                        text-transform: uppercase; color: #888; }
+  table.facts p.value { font-size: 11.5pt; margin-top: 0.6mm; }
+  table.facts p.note { font-size: 7.5pt; color: #777; margin-top: 0.3mm; }
+
+  /* A figure that wants reading twice: an end date close enough to
+     plan around, or one already past. */
+  .warn { color: #b26a00; }
+  .alarm { color: #b02a37; font-weight: bold; }
+
+  /* The project's own fields, in two columns so that the page is read
+     across and not down a thin strip of it. */
+  table.split { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  table.split > tr > td, table.split td.half { vertical-align: top;
+                                               padding-right: 8mm; }
+  p.group { margin: 0 0 1.5mm 0; font-size: 8pt; font-weight: bold;
+            letter-spacing: 0.3pt; text-transform: uppercase; color: #888;
+            border-bottom: 0.2pt solid #e6e6e6; padding-bottom: 0.8mm; }
+  table.fields { border-collapse: collapse; width: 100%; }
+  table.fields th { width: 23mm; text-align: left; vertical-align: top;
+                    font-weight: normal; color: #1864ab; padding: 0.6mm 2mm 0.6mm 0; }
+  table.fields td { vertical-align: top; padding: 0.6mm 0; }
+  table.fields td.users { white-space: pre-line; }
+  /* Small enough that a uuid fits the column whole: broken over two
+     lines it reads as two things rather than one. */
+  table.fields td.id { font-size: 7.5pt; color: #555; }
+
+  /* The resource counts: a kind to a row, a region to a column. */
+  table.counts { border-collapse: collapse; margin-bottom: 2mm; }
+  table.counts th, table.counts td { padding: 0.9mm 4mm 0.9mm 0;
+                                     text-align: right; white-space: nowrap; }
+  table.counts th { font-size: 7pt; letter-spacing: 0.4pt;
+                    text-transform: uppercase; color: #888;
+                    font-weight: normal; border-bottom: 0.4pt solid #bbb; }
+  table.counts th.kind, table.counts td.kind { text-align: left;
+                                               padding-right: 8mm; }
+  table.counts td.kind { color: #1864ab; }
+  table.counts td { border-bottom: 0.2pt solid #eee; }
+  table.counts .total { font-weight: bold; }
+
+  /* Resource tables. thead repeats on every page it spills onto, which
+     is the whole reason this is html and not hand placed flowables. */
+  table.rows { border-collapse: collapse; width: 100%; font-size: 7.5pt;
+               margin-bottom: 2mm; }
+  table.rows thead th { text-align: left; border-bottom: 0.6pt solid #666;
+                        padding: 0.8mm 1.5mm 0.8mm 0; white-space: nowrap; }
+  table.rows td { border-bottom: 0.2pt solid #e0e0e0; padding: 0.7mm 1.5mm 0.7mm 0;
+                  vertical-align: top; overflow-wrap: anywhere; }
+  table.rows td.right, table.rows th.right { text-align: right; }
+  table.rows td.nowrap { white-space: nowrap; }
+  table.rows td.id { word-break: break-all; color: #555; }
+  table.rows tr { break-inside: avoid; }
+  /* A resource that holds its quota while doing nothing. */
+  table.rows td.warn { color: #b26a00; }
+  /* A table of figures is set to its content rather than stretched
+     across the page: columns an inch apart are read by travelling
+     rather than by looking. */
+  table.rows.compact { width: auto; }
+  /* What a table says about itself: how to read it, and what in it
+     is worth acting on. */
+  p.caption { margin: 0 0 2mm 0; font-size: 7.5pt; color: #777; }
+  p.flag { margin: 1.5mm 0 0 0; font-size: 8pt; }
+
+  /* Quota pies. A fixed table rather than floats or flex, so that the
+     cells are the same width whether a project has four quotas or six,
+     and the pie in each is the same size. */
+  section.quota { break-inside: avoid; margin-bottom: 3mm; }
+  table.pies { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  table.pies td { text-align: center; vertical-align: top; padding: 0 1.5mm; }
+  svg.pie { display: block; width: 19mm; height: 19mm; margin: 0 auto 1.2mm auto; }
+  table.pies p { margin: 0; font-size: 7.5pt; line-height: 1.3; }
+  table.pies p.label { color: #1864ab; }
+  table.pies p.percent { color: #777; }
+  table.pies p.warning { margin-top: 0.4mm; font-size: 7.5pt; }
+
+  /* A table too wide for portrait gets landscape pages of its own. */
+  @page wide { size: A4 landscape; }
+  section.wide { page: wide; }
+
+  /* Charts. Each one stays whole on a page with its summary. */
+  section.chart { break-inside: avoid; margin-bottom: 5mm; }
+  .frame { display: flex; }
+  .yaxis { width: 20mm; flex: none; font-size: 7pt; color: #777;
+           display: flex; flex-direction: column; justify-content: space-between;
+           text-align: right; padding-right: 1.5mm; }
+  .area { flex: auto; border-left: 0.4pt solid #999;
+          border-bottom: 0.4pt solid #999; }
+  svg.plot { display: block; width: 100%; height: 26mm; }
+  .xaxis { display: flex; justify-content: space-between; font-size: 7pt;
+           color: #777; margin-left: 20mm; padding-top: 0.6mm; }
+  p.summary { margin: 1mm 0 0 20mm; font-size: 8pt; }
+  p.summary + p.summary { margin-top: 0.4mm; }
+  p.summary .sep { color: #aaa; }
+  /* A chart of two series has its axis across the middle, so the foot
+     of the frame is the bottom of the lower series, not zero. It is
+     given half again the height, since each series only has half of
+     it to fill. */
+  .area.paired { border-bottom-color: #ccc; }
+  .area.paired svg.plot { height: 36mm; }
+  p.summary .key { font-weight: bold; }
+  p.empty { margin: 1mm 0 0 0; font-size: 8pt; color: #777; }
+</style>
+</head>
+<body>
+
+{% if logo %}
+<img class="logo" src="{{ logo }}" alt="NREC">
+{% endif %}
+<h1>{{ headline.title }}</h1>
+<p class="covers">{{ headline.covers }}</p>
+{% if metadata.description and metadata.description != '(none)' %}
+<p class="desc">{{ metadata.description }}</p>
+{% endif %}
+
+{% set contents = sections | length > 1 %}
+{% if contents %}
+<nav class="toc">
+  <h2>Contents</h2>
+  <ul>
+    {% for section in sections.values() %}
+    <li>
+      <a href="#{{ section.anchor }}"><span class="num">{{ section.number }}</span> {{ section.title }}</a>
+    </li>
+    {% for part in section.heads.values() %}
+    <li class="part">
+      <a href="#{{ part.anchor }}"><span class="num">{{ part.number }}</span> {{ part.title }}</a>
+    </li>
+    {% endfor %}
+    {% endfor %}
+  </ul>
+</nav>
+{% endif %}
+
+{% if sections.info %}
+<section class="level1{% if not contents %} opening{% endif %}" id="{{ sections.info.anchor }}">
+{{ head(2, sections.info) }}
+
+<table class="facts"><tr>
+  {% for fact in facts %}
+  <td>
+    <p class="label">{{ fact.label }}</p>
+    <p class="value{% if fact.tone %} {{ fact.tone }}{% endif %}">{{ fact.value }}</p>
+    {% if fact.note %}
+    <p class="note{% if fact.tone %} {{ fact.tone }}{% endif %}">{{ fact.note }}</p>
+    {% endif %}
+  </td>
+  {% endfor %}
+</tr></table>
+
+{{ head(3, sections.info.heads.project) }}
+<table class="split"><tr>
+  <td class="half">
+    <p class="group">Contact</p>
+    <table class="fields">
+      {% for label, value in fields %}
+      <tr>
+        <th>{{ label }}</th>
+        <td{% if label == 'Project ID' %} class="id"{% endif %}>{{ value }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </td>
+  <td class="half">
+    <p class="group">Members</p>
+    <table class="fields">
+      {% for label, names in users %}
+      <tr><th>{{ label }}</th><td class="users">{{ names | join('\n') }}</td></tr>
+      {% else %}
+      <tr><td>(none)</td></tr>
+      {% endfor %}
+    </table>
+  </td>
+</tr></table>
+
+{% if resources %}
+{{ head(3, sections.info.heads.resources) }}
+<table class="counts">
+  <thead><tr>
+    <th class="kind">Resource</th>
+    {% for region in resources.regions %}
+    <th>{{ region }}</th>
+    {% endfor %}
+    {% if resources.totals %}
+    <th>Total</th>
+    {% endif %}
+  </tr></thead>
+  <tbody>
+    {% for row in resources.rows %}
+    <tr>
+      <td class="kind">{{ row.label }}</td>
+      {% for cell in row.cells %}
+      <td>{{ cell }}</td>
+      {% endfor %}
+      {% if resources.totals %}
+      <td class="total">{{ row.total }}</td>
+      {% endif %}
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% for note in resources.notes %}
+<p class="flag warn">{{ note }}</p>
+{% endfor %}
+{% endif %}
+
+{% if quotas %}
+{{ head(3, sections.info.heads.quotas) }}
+{% for block in quotas %}
+<section class="quota">
+  <h4>{{ block.region }}</h4>
+  <table class="pies"><tr>
+    {% for pie in block.pies %}
+    <td>
+      {% if pie %}
+      {{ pie.svg | safe }}
+      <p class="label">{{ pie.label }}</p>
+      <p class="amount">{{ pie.amount }}</p>
+      {% if pie.percent %}
+      <p class="percent">{{ pie.percent }}</p>
+      {% endif %}
+      {% if pie.warning %}
+      <p class="warning {{ pie.tone }}">{{ pie.warning }}</p>
+      {% endif %}
+      {% endif %}
+    </td>
+    {% endfor %}
+  </tr></table>
+</section>
+{% endfor %}
+{% endif %}
+</section>
+{% endif %}
+
+{% if sections.telemetry %}
+<section class="level1" id="{{ sections.telemetry.anchor }}">
+{{ head(2, sections.telemetry) }}
+<p class="desc">
+  {{ telemetry.start }} to {{ telemetry.end }} UTC
+  <span class="sep">&middot;</span>
+  {{ telemetry.instances }} instance(s),
+  {{ telemetry.allocated_vcpus }} allocated vCPUs,
+  {{ '%.0f' | format(telemetry.allocated_memory_mib / 1024) }} GiB allocated memory.
+</p>
+{% if usage %}
+<section>
+  {{ head(3, sections.telemetry.heads['usage']) }}
+  <table class="counts">
+    <thead><tr>
+      <th class="kind">Measure</th>
+      {% for region in usage.regions %}
+      <th>{{ region }}</th>
+      {% endfor %}
+      {% if usage.totals %}
+      <th>Total</th>
+      {% endif %}
+    </tr></thead>
+    <tbody>
+      {% for row in usage.rows %}
+      <tr>
+        <td class="kind">{{ row.label }}</td>
+        {% for cell in row.cells %}
+        <td>{{ cell }}</td>
+        {% endfor %}
+        {% if usage.totals %}
+        <td class="total">{{ row.total }}</td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if usage.note %}
+  <p class="flag">{{ usage.note }}</p>
+  {% endif %}
+</section>
+{% endif %}
+{% for chart in charts %}
+<section class="chart">
+  <h3 id="{{ chart.anchor }}"><span class="num">{{ chart.number }}</span> {{ chart.title }}
+    <span class="metric">{{ chart.metric }}</span></h3>
+  {% if chart.empty %}
+  <p class="empty">{{ chart.empty }}</p>
+  {% else %}
+  <div class="frame">
+    <div class="yaxis">
+      <span>{{ chart.top }} {{ chart.unit }}</span>
+      <span>0</span>
+      {% if chart.paired %}
+      <span>{{ chart.top }} {{ chart.unit }}</span>
+      {% endif %}
+    </div>
+    <div class="area{% if chart.paired %} paired{% endif %}">{{ chart.svg | safe }}</div>
+  </div>
+  <div class="xaxis"><span>{{ telemetry.start }}</span><span>{{ telemetry.end }}</span></div>
+  {% for series in chart.series %}
+  <p class="summary">
+    {% if series.label %}
+    <span class="key" style="color: {{ series.colour }}">{{ series.label }}</span>
+    {% endif %}
+    {% if series.empty %}
+    {{ series.empty }}
+    {% else %}
+    min {{ series.low }}, avg {{ series.average }}, max {{ series.peak }} {{ chart.unit }}
+    <span class="sep">&middot;</span> {{ series.reporting }}
+    {% if series.metric %}
+    <span class="sep">&middot;</span> {{ series.metric }}
+    {% endif %}
+    {% for clause in series.clauses %}
+    <span class="sep">&middot;</span> {{ clause }}
+    {% endfor %}
+    {% endif %}
+  </p>
+  {% endfor %}
+  {% endif %}
+</section>
+{% endfor %}
+{% if instances %}
+{# A plain section, not a chart: a project with many instances makes a
+   table that has to be allowed to run over a page, and its heading
+   repeats on every page it runs onto. #}
+<section>
+  {{ head(3, sections.telemetry.heads['per-instance']) }}
+  {% if instances.caption %}
+  <p class="caption">{{ instances.caption }}</p>
+  {% endif %}
+  <table class="rows compact">
+    <thead><tr>
+      {% for column in instances.columns %}
+      <th class="{{ column.class }}">{{ column.label }}</th>
+      {% endfor %}
+    </tr></thead>
+    <tbody>
+      {% for row in instances.rows %}
+      <tr>
+        {% for cell in row %}
+        <td class="{{ cell.class }}">{{ cell.value }}</td>
+        {% endfor %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% if instances.note %}
+  <p class="flag warn">{{ instances.note }}</p>
+  {% endif %}
+</section>
+{% endif %}
+</section>
+{% endif %}
+
+{% if sections.lists %}
+<section class="level1" id="{{ sections.lists.anchor }}">
+{{ head(2, sections.lists) }}
+{% for table in tables %}
+<section{% if table.wide %} class="wide"{% endif %}>
+<h3 id="{{ table.anchor }}"><span class="num">{{ table.number }}</span> {{ table.title }}</h3>
+<table class="rows">
+  <thead><tr>
+    {% for column in table.columns %}
+    <th class="{{ column.class }}">{{ column.label }}</th>
+    {% endfor %}
+  </tr></thead>
+  <tbody>
+    {% for row in table.rows %}
+    <tr>
+      {% for cell in row %}
+      <td class="{{ cell.class }}">{{ cell.value }}</td>
+      {% endfor %}
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+</section>
+{% endfor %}
+</section>
+{% endif %}
+
+</body>
+</html>

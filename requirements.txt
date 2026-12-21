@@ -13,6 +13,7 @@ statsd==3.2.1
 pika
 sensu_go
 prettytable==0.7.2
+rich
 requests
 boto3
 urllib3
@@ -25,6 +26,8 @@ configparser
 tweepy
 slack_sdk
 jinja2
+# report2.py --pdf; needs the pango system library and a font package
+weasyprint
 tabulate
 # needed for python-foreman
 dulwich==0.19.16
