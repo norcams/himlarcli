@@ -337,6 +337,9 @@
   {{ telemetry.allocated_vcpus }} allocated vCPUs,
   {{ '%.0f' | format(telemetry.allocated_memory_mib / 1024) }} GiB allocated memory.
 </p>
+{% for warning in warnings %}
+<p class="flag warn">{{ warning }}</p>
+{% endfor %}
 {% if usage %}
 <section>
   {{ head(3, sections.telemetry.heads['usage']) }}
