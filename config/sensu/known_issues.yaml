@@ -34,7 +34,10 @@ bgo:
     check: 'redfish-check'
     reason: 'The disk Disk10 predictive failure'
 
-osl: {}
+osl:
+  - host: 'osl-storage-v2d-33'
+    check: 'redfish-check'
+    reason: 'idrac not working'
 
 test01:
   - host: 'test01-compute-04'
