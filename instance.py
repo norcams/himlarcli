@@ -5,7 +5,7 @@ Instance search, statistics and state changes for the NREC cloud.
 The 'statistics' action counts instances across all (or one) region,
 grouped by project type, by the email domain of the owning user, or by
 the organization derived from that domain. The 'search' action looks
-up instances by name glob, IP address or the user that created them.
+up instances by name glob, IP address, flavor or the user that created them.
 
 Search can also report the locked instances, with the reason nova
 recorded and when the lock was set.
@@ -202,9 +202,8 @@ def parse_addresses(values):
 def split_values(values, option):
     """
     Flatten a multi value option into a list of single values. --ip,
-    --user and --project all take theirs either as separate arguments
-    or comma separated, and this is what makes both forms work. Repeats
-    are dropped.
+    --user, --project and --flavor all take theirs either as separate
+    arguments or comma separated. Repeats are dropped.
     """
     if isinstance(values, str): # a lone value, not a list of them
         values = [values]
@@ -289,6 +288,11 @@ def matches_filters(instance, resolved):
     if options.name and not match_name(instance, options.name,
                                        options.ignore_case):
         return False
+    if resolved['flavors']:
+        flavor = instance.flavor.get('original_name')
+        if not flavor or not any(fnmatch.fnmatchcase(flavor, pattern)
+                                 for pattern in resolved['flavors']):
+            return False
     if options.locked and not getattr(instance, 'locked', False):
         return False
     if resolved['users'] and instance.user_id not in resolved['users']:
@@ -592,13 +596,12 @@ def action_statistics():
 
 def action_search():
     """
-    Search for instances by name glob and/or IP address. Both filters
-    may be combined, in which case an instance has to match both.
+    Search for instances by name glob, IP address, flavor and other
+    filters. An instance has to match every filter given.
 
-    --ip, --user and --project each take several values, either as
-    separate arguments or comma separated. An instance is reported once
-    however many of the values match it, so passing both the IPv4 and
-    the IPv6 address of one host is harmless.
+    --ip, --user, --project and --flavor each take several values, either
+    as separate arguments or comma separated. An instance is reported once
+    however many of the values match it.
 
     --locked narrows the result to locked instances and reports when
     each one was locked and why. On its own it lists every locked
@@ -607,13 +610,15 @@ def action_search():
 
     --ip matches an address, --user the instances those users created,
     and --project every instance in those projects, whoever created
-    them.
+    them. --flavor matches the flavor name shown in the output against
+    case-sensitive shell-style globs; quote globs to protect them from
+    expansion by the shell.
 
     The most selective criterion decides where the candidates come
     from: an address goes through neutron, a user, a project or the
-    lock through nova's own filters, and only a bare name search has to
-    list whole regions. The remaining criteria are then applied to what
-    comes back.
+    lock through nova's own filters, and a bare name or flavor search
+    has to list whole regions. The remaining criteria are then applied
+    to what comes back.
 
     With --id-only the matching instance ids are printed bare, one per
     line, for feeding into a shell loop or xargs.
@@ -626,12 +631,13 @@ def action_search():
     from one deployment to the next.
     """
     if not (options.name or options.ip or options.locked or options.user
-            or options.project):
-        himutils.fatal('search needs --name, --ip, --user, --project '
+            or options.project or options.flavor):
+        himutils.fatal('search needs --name, --ip, --user, --project, --flavor '
                        'and/or --locked')
     resolved = {
         'users': resolve_users(options.user) if options.user else [],
         'projects': resolve_projects(options.project) if options.project else [],
+        'flavors': split_values(options.flavor, '--flavor') if options.flavor else [],
     }
     addresses = parse_addresses(options.ip) if options.ip else []
     if options.name:

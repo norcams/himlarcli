@@ -2,7 +2,7 @@
 desc:         'Instance search, statistics and state changes. Use <action> -h for help on each action'
 actions:
   'statistics': 'Instance counts, grouped by project type, email domain or organization'
-  'search':   'Search for instances by name and/or IP address'
+  'search':   'Search for instances by name, IP address, flavor and other filters'
   'start':    'Start one or more instances'
   'stop':     'Stop one or more instances'
   'lock':     'Lock one or more instances, with a reason'
@@ -40,6 +40,12 @@ opt_args:
     'dest':     'name'
     'help':     'instance name to search for, may be globbed (* ? [seq])'
     'metavar':  '<glob>'
+  '--flavor':
+    'sub':      'search'
+    'dest':     'flavor'
+    'help':     'only instances with these flavor names or globs (* ? [seq]); quote globs to protect them from the shell'
+    'metavar':  '<flavor-glob>'
+    'nargs':    '+'
   '--ip':
     'sub':      'search'
     'dest':     'ip'
