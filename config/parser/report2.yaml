@@ -154,6 +154,16 @@ opt_args:
     'default':  'Your NREC Resources (Monthly Reminder)'
     'help':     'subject of the mail. $project, $period, $enddate, $admin
                  and $contact are filled in, as they are in the template'
+  '--project':
+    'sub':      ['mail']
+    'dest':     'project'
+    'metavar':  '<project>'
+    'nargs':    '+'
+    'help':     'mail only these projects, named as separate arguments or
+                 comma separated, instead of every project in the cloud.
+                 A project named here is mailed even where the monthly run
+                 would leave it out, and the run says so'
+    'weight':   85
   '--force':
     'sub':      ['mail']
     'dest':     'force'
