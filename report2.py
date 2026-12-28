@@ -29,6 +29,10 @@ The 'mail' action is the monthly reminder, one mail per project to the
 same two people, carrying the pdf report of the month that has just
 ended. It leaves out demo projects, projects that are not enabled, and
 projects that neither ran nor held anything at all in the period.
+'--project' names the projects to mail instead of every one of them,
+which is how the action is tried out without writing to the whole
+cloud; a project named that way is mailed even where the monthly run
+would have left it out, and the run says so.
 
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
@@ -817,6 +821,11 @@ def action_mail():
     a project in quarantine is being told about that instead - and so
     is any project that neither ran nor held anything at all, which
     has nobody to remind of anything.
+
+    None of that applies to a project named with --project: naming one
+    is asking for it to be mailed, and a test run that silently mailed
+    nobody would teach the tester nothing. Every such project is said
+    to be the exception it is.
     """
     check_period_mixing(period_options_given())
     check_template()
@@ -824,17 +833,20 @@ def action_mail():
     # pdf cannot send any of these mails, and should say so at once.
     pdf_tools()
     period = mail_period()
-    projects = [project for project in kc.get_projects()
-                if mail_candidate(project)]
-    if not confirm_mail(len(projects)):
+    projects = mail_projects()
+    if not confirm_mail(projects):
         return
     mailer, sent = None, 0
     for project in projects:
         report = collect_project(project, list(TELEMETRY_GROUPS),
                                  verbose=True, quotas=True, period=period)
         if used_nothing(report):
-            print(f'Nothing to report for {project.name}')
-            continue
+            if not options.project:
+                print(f'Nothing to report for {project.name}')
+                continue
+            himutils.warning(f'{project.name} neither ran nor holds '
+                             'anything, and is mailed only because '
+                             '--project named it')
         mailer = mailer or notify_client()
         sent += mail_report(mailer, project, report, period)
     close_client(mailer)
@@ -896,9 +908,36 @@ def mail_period():
         options.month = 'previous'
     return telemetry_period()
 
-def mail_candidate(project):
+def mail_projects():
     """
-    Whether the monthly mail is for this project at all.
+    The projects the monthly mail is for: the ones --project names, or
+    every project the cloud holds that the reminder is meant for.
+
+    A name that matches no project stops the run. A typo would
+    otherwise mail nobody and look exactly like a month in which
+    nothing happened.
+    """
+    if not options.project:
+        return [project for project in kc.get_projects()
+                if not mail_exclusion(project)]
+    projects = []
+    for name in split_values(options.project, '--project'):
+        project = kc.get_project_by_name(name)
+        if not project:
+            himutils.fatal(f'no project found for {name}, '
+                           'check the spelling and the case')
+        exclusion = mail_exclusion(project)
+        if exclusion:
+            himutils.warning(f'{project.name} {exclusion}, and is mailed '
+                             'only because --project named it')
+        if project.id not in [found.id for found in projects]:
+            projects.append(project)
+    return projects
+
+def mail_exclusion(project):
+    """
+    Why the monthly mail is not for this project, or nothing where it
+    is.
 
     Demo projects keep a lifetime of their own and are left out, as
     they are everywhere else here. A project that is not enabled is in
@@ -906,20 +945,48 @@ def mail_candidate(project):
     is not this one.
     """
     if project_field(project, 'type') == 'demo':
-        return False
-    return bool(project.enabled)
+        return 'is a demo project'
+    if not project.enabled:
+        return 'is not enabled'
+    return None
 
-def confirm_mail(count):
+def split_values(values, option):
+    """
+    Flatten a multi value option into a list of single values, given
+    either as separate arguments or comma separated. Repeats are
+    dropped, and the order given is kept.
+    """
+    if isinstance(values, str):     # a lone value, not a list of them
+        values = [values]
+    flattened = []
+    for value in values:
+        for item in value.split(','):
+            item = item.strip()
+            if item and item not in flattened:
+                flattened.append(item)
+    if not flattened:
+        himutils.fatal(f'no value given in {option}')
+    return flattened
+
+def confirm_mail(projects):
     """
     Ask before mailing anyone, unless the run says not to.
 
     --force is what a cron job passes. A dry run is not asked about,
-    since it sends nothing.
+    since it sends nothing. Named projects are named back, since there
+    are few enough of them to read and they are the ones a mistake
+    would be most immediate in; of a whole cloud only the count is
+    worth printing, and even that is a ceiling, since a project with
+    nothing to report is dropped after it has been collected.
     """
     if options.force or options.dry_run:
         return True
+    if options.project:
+        named = ', '.join(project.name for project in projects)
+        return himutils.confirm_action(
+            f'Send mail about {len(projects)} project(s): {named}?')
     return himutils.confirm_action(
-        f'Send mail about (potentially) {count} projects?')
+        f'Send mail about (potentially) {len(projects)} projects?')
 
 def used_nothing(report):
     """
