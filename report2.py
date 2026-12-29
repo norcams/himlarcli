@@ -256,6 +256,14 @@ DORMANT_NOTES = (('instances', 'not running', 'vCPU and memory quota'),
 # vcpu is a machine running an idle operating system and nothing else.
 TELEMETRY_IDLE_RATIO = 0.02
 
+# What the per instance figures are, in the words both renderings use.
+# A figure there is one number for the whole period, and a reader who
+# takes it for a reading at the end of the period, or for a total,
+# reads the table wrong. The terminal says it in the table title, the
+# pdf in the caption: a pdf heading is a line in the table of contents
+# as well, and stays the two words that belong there.
+INSTANCE_AVERAGED = 'averaged over the period'
+
 # The resource hours the report shows, in the printed order, as
 # (key, label). An hour here is an hour the project held the resource,
 # whether or not it did anything with it, which is what nova counts
@@ -2547,7 +2555,7 @@ def output_instances(telemetry):
     if not rows or not columns:
         return
     table = Table(box=box.SIMPLE_HEAD,
-                  title='Per instance, averaged over the period',
+                  title=f'Per instance, {INSTANCE_AVERAGED}',
                   title_justify='left',
                   title_style='bold',
                   caption=instance_caption(columns),
@@ -2587,15 +2595,24 @@ def instance_columns(telemetry):
                         f" ({scale['unit']})" if scale['unit'] else ''))
     return columns
 
-def instance_caption(columns):
+def instance_caption(columns, averaged=False):
     """
     Say which way round a column of two series is read, for the
-    columns that hold two.
+    columns that hold two, and - where the rendering has not already
+    said it above the table - that every figure is an average.
+
+    The clauses are one lowercase list rather than sentences, so that
+    the averaging reads as the last thing said about the columns:
+    'disk as read / write, network as in / out, each averaged over the
+    period'.
     """
-    paired = [f"{title.lower()} as "
-              f"{' / '.join(label for label, _k, _s in series)}"
-              for title, series, _scale, _unit in columns if len(series) > 1]
-    return ', '.join(paired)
+    clauses = [f"{title.lower()} as "
+               f"{' / '.join(label for label, _k, _s in series)}"
+               for title, series, _scale, _unit in columns if len(series) > 1]
+    if averaged:
+        clauses.append(f'each {INSTANCE_AVERAGED}' if clauses
+                       else INSTANCE_AVERAGED)
+    return ', '.join(clauses)
 
 def instance_figure(telemetry, row, series, scale):
     """
@@ -3580,7 +3597,9 @@ def pdf_instances(telemetry):
     beside the charts of the project's totals.
 
     The columns are the charts, in their own units, so that a figure
-    here can be held against the chart above it.
+    here can be held against the chart above it. The caption carries
+    the averaging the terminal puts in its table title, which a pdf
+    heading cannot: it is a line in the table of contents as well.
     """
     rows = telemetry.get('per_instance') or []
     columns = instance_columns(telemetry)
@@ -3597,7 +3616,7 @@ def pdf_instances(telemetry):
                      'class': 'right nowrap'}
                     for _title, series, scale, _unit in columns]
                  for row in rows],
-        'caption': instance_caption(columns),
+        'caption': instance_caption(columns, averaged=True),
         'note': idle_note(telemetry)}
 
 def pdf_charts(telemetry):
