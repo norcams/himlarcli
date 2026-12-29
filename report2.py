@@ -34,6 +34,10 @@ which is how the action is tried out without writing to the whole
 cloud; a project named that way is mailed even where the monthly run
 would have left it out, and the run says so.
 
+Every option that takes more than one value - '--telemetry', '--days'
+and '--project' - takes them in the same three forms: as separate
+arguments, comma separated, or by repeating the option.
+
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
 stays free of presentation. '--format json' prints the whole report as
@@ -953,17 +957,25 @@ def mail_exclusion(project):
 def split_values(values, option):
     """
     Flatten a multi value option into a list of single values, given
-    either as separate arguments or comma separated. Repeats are
-    dropped, and the order given is kept.
+    as separate arguments, comma separated, or by repeating the
+    option. Every option here that takes more than one value takes all
+    three, and comes through this. Repeats are dropped, and the order
+    given is kept.
+
+    An option that may be repeated holds one list per occurrence, so
+    what arrives is a list of lists; one that may not holds a flat
+    list, and a lone string is accepted too, so that the shape of the
+    yaml is not a shape the caller has to know.
     """
     if isinstance(values, str):     # a lone value, not a list of them
         values = [values]
     flattened = []
     for value in values:
-        for item in value.split(','):
-            item = item.strip()
-            if item and item not in flattened:
-                flattened.append(item)
+        for item in [value] if isinstance(value, str) else value:
+            for part in item.split(','):
+                part = part.strip()
+                if part and part not in flattened:
+                    flattened.append(part)
     if not flattened:
         himutils.fatal(f'no value given in {option}')
     return flattened
@@ -1071,9 +1083,14 @@ def notify_days():
     fetched: a cron job that quietly notified nobody would be worse
     than one that failed. A number given twice is one number, where
     the original notified such a project twice over.
+
+    No --days at all is no day in particular, which only --list is
+    allowed to mean; check_notify_options() refuses the rest.
     """
+    if not options.days:
+        return set()
     days = set()
-    for value in options.days or []:
+    for value in split_values(options.days, '--days'):
         try:
             days.add(int(value))
         except ValueError:
@@ -1826,25 +1843,23 @@ def telemetry_groups():
     """
     Which chart groups --telemetry asks for. Given no list, or 'all',
     it is every group. The groups come back in the order they are
-    drawn, so that '-t network,cpu' still reports cpu first.
+    drawn, so that '-t network cpu' still reports cpu first.
+
+    The option holds one list per occurrence, so '-t' on its own is a
+    list of nothing: that is the no list case, and every other way of
+    naming no group at all is a typo the run stops on.
     """
-    value = options.telemetry
-    if value in (None, 'all'):
+    if options.telemetry is None or not any(options.telemetry):
         return list(TELEMETRY_GROUPS)
     chosen = set()
-    for item in value.split(','):
-        item = item.strip().lower()
-        if not item:
-            continue
+    for item in split_values(options.telemetry, '--telemetry'):
+        item = item.lower()
         if item == 'all':
             return list(TELEMETRY_GROUPS)
         if item not in TELEMETRY_GROUPS:
             himutils.fatal(f'unknown telemetry group {item}, use '
                            f"{', '.join(TELEMETRY_GROUPS)} or all")
         chosen.add(item)
-    if not chosen:
-        himutils.fatal('--telemetry was given no group, use '
-                       f"{', '.join(TELEMETRY_GROUPS)} or all")
     return [name for name in TELEMETRY_GROUPS if name in chosen]
 
 def collect_telemetry(project, period, groups):

@@ -36,13 +36,15 @@ opt_args:
     'sub':      ['project']
     'alias':    '-t'
     'dest':     'telemetry'
-    'metavar':  '<groups>'
-    'nargs':    '?'
-    'const':    'all'
+    'metavar':  '<group>'
+    'action':   'append'
+    'nargs':    '*'
     'help':     'report aggregated telemetry for the instances of the
-                 project, drawn as charts. Takes a comma separated list of
-                 cpu, memory, disk and network, and reports all of them
-                 when given no list'
+                 project, drawn as charts. Takes cpu, memory, disk and
+                 network, named as separate arguments, comma separated or
+                 by repeating the option, and reports all of them when
+                 given no group. Name the project before this option, which
+                 otherwise reads the name as a group'
   '--month':
     'sub':      ['project', 'mail']
     'dest':     'month'
@@ -120,12 +122,14 @@ opt_args:
     'dest':     'days'
     'metavar':  '<days>'
     'action':   'append'
+    'nargs':    '+'
     'help':     'the number of days until the end date, or since the start
-                 of the quarantine, that a project is reported for. Give it
-                 more than once for more than one count, and a negative
-                 number for a date already past. With --list it narrows the
-                 listing; without it, the projects it picks out are the
-                 ones that are mailed'
+                 of the quarantine, that a project is reported for. Give
+                 more than one count as separate arguments, comma separated
+                 or by repeating the option, and a negative number for a
+                 date already past. With --list it narrows the listing;
+                 without it, the projects it picks out are the ones that
+                 are mailed'
   '--list':
     'sub':      ['enddate', 'quarantine']
     'dest':     'list'
@@ -158,11 +162,13 @@ opt_args:
     'sub':      ['mail']
     'dest':     'project'
     'metavar':  '<project>'
+    'action':   'append'
     'nargs':    '+'
-    'help':     'mail only these projects, named as separate arguments or
-                 comma separated, instead of every project in the cloud.
-                 A project named here is mailed even where the monthly run
-                 would leave it out, and the run says so'
+    'help':     'mail only these projects, named as separate arguments,
+                 comma separated or by repeating the option, instead of
+                 every project in the cloud. A project named here is mailed
+                 even where the monthly run would leave it out, and the run
+                 says so'
     'weight':   85
   '--force':
     'sub':      ['mail']
