@@ -124,12 +124,15 @@ opt_args:
     'action':   'append'
     'nargs':    '+'
     'help':     'the number of days until the end date, or since the start
-                 of the quarantine, that a project is reported for. Give
-                 more than one count as separate arguments, comma separated
-                 or by repeating the option, and a negative number for a
-                 date already past. With --list it narrows the listing;
-                 without it, the projects it picks out are the ones that
-                 are mailed'
+                 of the quarantine, that a project is reported for. Takes a
+                 count, as 90, or a range of them, as 90-100 or 90..100,
+                 and a negative count for a date already past. Give more
+                 than one count as separate arguments, comma separated or
+                 by repeating the option. A value that starts with a minus
+                 has to be joined to the option with =, as --days=-30..-1,
+                 or it is read as an option of its own. With --list it
+                 narrows the listing; without it, the projects it picks
+                 out are the ones that are mailed'
   '--list':
     'sub':      ['enddate', 'quarantine']
     'dest':     'list'
