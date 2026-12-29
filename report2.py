@@ -256,6 +256,21 @@ DORMANT_NOTES = (('instances', 'not running', 'vCPU and memory quota'),
 # vcpu is a machine running an idle operating system and nothing else.
 TELEMETRY_IDLE_RATIO = 0.02
 
+# How many idle instances the note names in the line itself. Past this
+# many the line counts them and the names are listed one to a line
+# instead: a project running thirty instances that are all but idle
+# would otherwise turn the note into a paragraph that has to be read
+# to the end to find out which instances it means.
+TELEMETRY_IDLE_INLINE = 3
+
+# What the per instance figures are, in the words both renderings use.
+# A figure there is one number for the whole period, and a reader who
+# takes it for a reading at the end of the period, or for a total,
+# reads the table wrong. The terminal says it in the table title, the
+# pdf in the caption: a pdf heading is a line in the table of contents
+# as well, and stays the two words that belong there.
+INSTANCE_AVERAGED = 'averaged over the period'
+
 # The resource hours the report shows, in the printed order, as
 # (key, label). An hour here is an hour the project held the resource,
 # whether or not it did anything with it, which is what nova counts
@@ -299,6 +314,9 @@ DAYS_WIDEST = 3660
 # a headline, where a dash would be read as part of a date range.
 PERIOD_DASH = '\u2013'
 CLAUSE_DOT = '\u00b7'
+
+# Marks one name in a list set under the line that counts them.
+BULLET = '\u2022'
 
 # What the telemetry collects, as series key -> (resource type, metric,
 # aggregation, unit, conversion). The conversion turns one raw gnocchi
@@ -364,6 +382,28 @@ GROUP_SERIES = {'cpu': ('cpu', 'vcpus'),
 GROUPBY = {INSTANCE_TYPE: 'id',
            DISK_TYPE: 'instance_id',
            NETWORK_TYPE: 'instance_id'}
+
+# The attribute that names the device a per device resource is, asked
+# for beside the instance it belongs to so that one request answers
+# per disk as well as per instance. Ceilometer records the libvirt
+# target in 'name': 'sda' for a disk, 'tapb8e16df8-d5' for an
+# interface. An instance is its own resource and has no device.
+DEVICE_ATTRIBUTE = {DISK_TYPE: 'name', NETWORK_TYPE: 'name'}
+
+# The series the per instance table splits by device: an instance's
+# own line reads its root disk, and a line under it reads one disk
+# attached to it. Interfaces are collected per device the same way but
+# are not split in the table - nearly every instance has one, and a
+# tap device is not a name a reader would know it by.
+SPLIT_SERIES = ('disk_read', 'disk_write')
+
+# Cinder reports where a volume is attached as a path, and gnocchi
+# keeps the bare device: '/dev/sdb' is 'sdb'.
+DEVICE_PREFIX = '/dev/'
+
+# How much of an id is enough to find a volume by in a listing that
+# carries the whole of it.
+ID_SHORT = 8
 
 # Byte rates are collected in B/s and converted when drawn, since which
 # unit reads well depends on how busy the project is. Largest first.
@@ -1523,9 +1563,14 @@ def collect_project(project, groups, verbose, quotas, period=None):
               'users': collect_users(project)}
     if quotas:
         report['quotas'] = collect_quotas(project)
+    # Read by what the project holds and by the disks of its
+    # instances, so fetched here where both can be given the same
+    # listing, and only where one of them is being reported.
+    volumes = (project_volumes(project)
+               if verbose or 'disk' in groups else [])
     if verbose:
         report['zones'] = collect_zones(project)
-        report['volumes'] = collect_volumes(project)
+        report['volumes'] = collect_volumes(volumes)
         report['snapshots'] = collect_snapshots(project)
         report['images'] = collect_images(project)
         report['instances'] = collect_instances(project)
@@ -1535,7 +1580,8 @@ def collect_project(project, groups, verbose, quotas, period=None):
     else:
         report['counts'], report['dormant'] = collect_counts(project)
     if groups:
-        report['telemetry'] = collect_telemetry(project, period, groups)
+        report['telemetry'] = collect_telemetry(project, period, groups,
+                                                volumes)
     return report
 
 def collect_metadata(project):
@@ -1721,18 +1767,33 @@ def collect_zones(project):
     return [{'id': zone['id'], 'name': zone['name']}
             for zone in list_zones(project)]
 
-def collect_volumes(project):
+def project_volumes(project):
+    """
+    The volumes of the project in every selected region, in detail, as
+    (region, volume).
+
+    Fetched once and handed to both the parts of the report that read
+    them - the listing of what the project holds, and the disks of its
+    instances - rather than cached: a keystone project defines
+    equality and no hash, so it cannot be the key of anything.
+
+    The detailed listing is the one that has to be asked for. The
+    short one carries the id of a volume and little else, its
+    attachments included.
+    """
+    return [(region, volume)
+            for region, found in per_region(cinder_client, list_volumes,
+                                            project, True)
+            for volume in found]
+
+def collect_volumes(volumes):
     """The volumes of the project, in every selected region."""
-    volumes = []
-    for region, found in per_region(cinder_client, list_volumes,
-                                    project, True):
-        for volume in found:
-            volumes.append({'id': volume.id,
-                            'size': f'{volume.size} GiB',
-                            'type': volume.volume_type,
-                            'status': volume.status,
-                            'region': region})
-    return volumes
+    return [{'id': volume.id,
+             'size': f'{volume.size} GiB',
+             'type': volume.volume_type,
+             'status': volume.status,
+             'region': region}
+            for region, volume in volumes]
 
 def collect_snapshots(project):
     """The volume snapshots of the project, in every selected region."""
@@ -1897,7 +1958,7 @@ def telemetry_groups():
         chosen.add(item)
     return [name for name in TELEMETRY_GROUPS if name in chosen]
 
-def collect_telemetry(project, period, groups):
+def collect_telemetry(project, period, groups, volumes=()):
     """
     Collect the use of the project over the period, summed over the
     instances it is running, for each group of charts asked for.
@@ -1934,7 +1995,12 @@ def collect_telemetry(project, period, groups):
                           'name': instance.name,
                           'region': region,
                           'vcpus': int(instance.flavor.get('vcpus') or 0),
-                          'memory_mib': int(instance.flavor.get('ram') or 0)}
+                          'memory_mib': int(instance.flavor.get('ram') or 0),
+                          'root_device': root_device(instance),
+                          # Filled in by collect_disks() where the
+                          # disks were collected and there is more
+                          # than one of them.
+                          'disks': []}
                          for region, instance in sorted(
                              instances, key=lambda found: (found[1].name,
                                                            found[0]))]}
@@ -1949,7 +2015,100 @@ def collect_telemetry(project, period, groups):
     telemetry['unreachable'] = unreachable
     for key in keys:
         telemetry[key] = collect_series(period, key, fetched[key])
+    if 'disk' in groups:
+        collect_disks(telemetry, volumes)
     return telemetry
+
+def root_device(instance):
+    """
+    Which disk of an instance holds its operating system, as the bare
+    device name gnocchi keeps it under, or None where nova does not
+    say.
+
+    Nova reports it as a path, '/dev/sda'. It is an extended attribute
+    and not every instance carries it, so the absence is a case of its
+    own rather than something to be worked around here: collect_disks()
+    falls back to the one disk an instance has, and an instance with
+    several and no root named has all of them reported under it.
+    """
+    found = getattr(instance, 'OS-EXT-SRV-ATTR:root_device_name', None)
+    if not found:
+        return None
+    return str(found).removeprefix(DEVICE_PREFIX) or None
+
+def collect_disks(telemetry, volumes):
+    """
+    Name the disks each instance has besides the one it boots from, so
+    that the table can report them one to a line under it.
+
+    The devices are the ones that reported measures, not the ones the
+    project holds: a volume attached after the period, or one that
+    never reported, has nothing to put on a line. Each is named after
+    the volume cinder says is attached there, where one is - a disk
+    that is not a volume keeps its device name alone.
+    """
+    attached = collect_attachments(volumes)
+    for row in telemetry['per_instance']:
+        devices = sorted({device for key in SPLIT_SERIES
+                          for device in (((telemetry.get(key) or {})
+                                          .get('devices') or {})
+                                         .get(row['id']) or {})})
+        # One disk is the root disk, whatever nova did or did not say
+        # about it, and belongs on the instance's own line.
+        if not row['root_device'] and len(devices) == 1:
+            row['root_device'] = devices[0]
+        row['disks'] = [
+            {'device': device,
+             'label': disk_label(device, attached.get((row['region'],
+                                                       row['id'], device)))}
+            for device in devices if device != row['root_device']]
+
+def collect_attachments(volumes):
+    """
+    Where the volumes of the project are attached, as {(region,
+    instance id, device): volume}, out of the listing collect_project()
+    made.
+
+    A volume attached to nothing, or attached to something in another
+    project, has no line of its own to name and is left out.
+    """
+    attached = {}
+    for region, volume in volumes:
+        for attachment in (getattr(volume, 'attachments', None) or []):
+            device = (attachment.get('device') or '')
+            server = attachment.get('server_id')
+            if not device or not server:
+                continue
+            attached[(region, server,
+                      device.removeprefix(DEVICE_PREFIX))] = volume
+    return attached
+
+def disk_label(device, volume):
+    """
+    How one disk is named where it stands under its instance: the
+    device, and the volume attached there where there is one.
+
+    A volume is named by its name where it has one and by the start of
+    its id where it does not, which is enough to find it by in the
+    listing of volumes that carries the whole id. The size comes along
+    either way: it is what tells two volumes of a project apart at a
+    glance.
+    """
+    if volume is None:
+        return device
+    name = (getattr(volume, 'name', '') or '').strip()
+    return f' {CLAUSE_DOT} '.join([device, name or short_id(volume.id),
+                                   f'{volume.size} GiB'])
+
+def short_id(value):
+    """
+    Enough of an id to find the whole of it by, where the whole of it
+    is printed elsewhere in the same report. An id already that short
+    is printed whole and without an ellipsis, since a cut is only
+    worth marking where something was cut.
+    """
+    return (str(value) if len(str(value)) <= ID_SHORT
+            else f'{str(value)[:ID_SHORT]}\u2026')
 
 def telemetry_warnings(telemetry):
     """
@@ -2038,8 +2197,9 @@ def usage_note(usage):
 def fetch_all_series(project, instances, period, keys):
     """
     Fetch every series the report needs, as ({series key: [(instance
-    id, rows)]}, {region: what went wrong}) with one entry per resource
-    that answered and one per region that could not be asked.
+    id, device, rows)]}, {region: what went wrong}) with one entry per
+    resource that answered and one per region that could not be
+    asked.
 
     One request per metric and region, all of them asked for at once.
     Each request stands on its own - gnocchi is asked about one metric
@@ -2068,6 +2228,32 @@ def fetch_all_series(project, instances, period, keys):
             unreachable.setdefault(region, failure)
     return fetched, unreachable
 
+def bucket_fetched(period, convert, fetched):
+    """
+    Put every series that answered onto one grid of buckets, and
+    gather them three ways: in the order they answered, by instance,
+    and by device.
+
+    An instance can have several of a resource - a disk, an interface
+    - and what the instance used is all of them together, which is why
+    the same bucketed series is gathered under the instance and under
+    its device both.
+    """
+    series, by_instance, by_device = [], {}, {}
+    for instance_id, device, rows in fetched:
+        interval, points = pick_granularity(rows)
+        if not points:
+            continue
+        bucketed = bucket_series(
+            [(timestamp, convert(value, interval))
+             for timestamp, value in points], period)
+        series.append(bucketed)
+        by_instance.setdefault(instance_id, []).append(bucketed)
+        if device:
+            (by_device.setdefault(instance_id, {})
+             .setdefault(device, []).append(bucketed))
+    return series, by_instance, by_device
+
 def collect_series(period, key, fetched):
     """
     Collect one series: the project's total of one metric over the
@@ -2078,21 +2264,14 @@ def collect_series(period, key, fetched):
     comparable numbers rather than of whatever timestamps each resource
     reported at, and so that the report can say how many instances had
     measures.
+
+    Summed twice over, where a resource is a device: once per instance
+    for the instance's own figures, and once per device for the lines
+    the table sets under it. The two are taken from the same buckets,
+    so a disk cannot come to disagree with the instance it is in.
     """
     _resource_type, metric, aggregation, unit, convert = SERIES[key]
-    series = []
-    by_instance = {}
-    for instance_id, rows in fetched:
-        interval, points = pick_granularity(rows)
-        if not points:
-            continue
-        bucketed = bucket_series(
-            [(timestamp, convert(value, interval))
-             for timestamp, value in points], period)
-        series.append(bucketed)
-        # An instance can have several of a resource - a disk, an
-        # interface - and what it used is all of them together.
-        by_instance.setdefault(instance_id, []).append(bucketed)
+    series, by_instance, by_device = bucket_fetched(period, convert, fetched)
     # 'collected' counts the resources gnocchi answered for, which for
     # a disk or an interface is more than one per instance;
     # 'reporting' counts instances either way, so the charts read
@@ -2110,7 +2289,13 @@ def collect_series(period, key, fetched):
             # shift by a rounding step for being added up differently.
             'values': sum_series(series),
             'instances': {instance_id: series_figures(sum_series(found))
-                          for instance_id, found in by_instance.items()}}
+                          for instance_id, found in by_instance.items()},
+            # Empty for a series that is not per device, where every
+            # figure is the instance's own.
+            'devices': {instance_id: {device: series_figures(
+                                          sum_series(found))
+                                      for device, found in devices.items()}
+                        for instance_id, devices in by_device.items()}}
 
 def series_figures(values):
     """
@@ -2134,15 +2319,19 @@ def fetch_series(region, resource_type, metric, aggregation, period,
                  project_id, instance_ids):
     """
     Fetch one metric for every resource of one type that belongs to the
-    project, as ([(instance id, rows)], what went wrong) with one entry
-    per resource and nothing the second way round when the region
-    answered - with measures or with none of them.
+    project, as ([(instance id, device, rows)], what went wrong) with
+    one entry per resource and nothing the second way round when the
+    region answered - with measures or with none of them. The device
+    is None for a resource that is an instance.
 
     This is one request per metric and region. Gnocchi finds the
     project's resources itself - project_id is a built-in attribute of
     every gnocchi resource - and groups the answer by the attribute
-    naming the instance each resource belongs to, so nothing has to be
-    looked up or fetched per instance, disk or interface.
+    naming the instance each resource belongs to, and by the one
+    naming the device where the resource is one, so nothing has to be
+    looked up or fetched per instance, disk or interface. Grouping by
+    both costs no more than grouping by the instance alone: it is the
+    same request, and the same resources are read for it.
 
     No aggregation across metrics is asked for: the series come back
     one per resource and are summed in collect_series(). That keeps the
@@ -2156,12 +2345,14 @@ def fetch_series(region, resource_type, metric, aggregation, period,
     start, end = period
     client = gnocchi_client(region).get_client()
     attribute = GROUPBY[resource_type]
+    device_attribute = DEVICE_ATTRIBUTE.get(resource_type)
     try:
         groups = client.aggregates.fetch(
             operations=f'(metric {metric} {aggregation})',
             search={'=': {'project_id': project_id}},
             resource_type=resource_type,
-            groupby=[attribute],
+            groupby=([attribute] if not device_attribute
+                     else [attribute, device_attribute]),
             start=start,
             stop=end)
     except TELEMETRY_ANSWERED as exc:
@@ -2176,13 +2367,15 @@ def fetch_series(region, resource_type, metric, aggregation, period,
         return [], str(exc)
     found = []
     for group in groups:
-        instance_id = (group.get('group') or {}).get(attribute)
+        grouped = group.get('group') or {}
+        instance_id = grouped.get(attribute)
         if instance_id not in instance_ids:
             logger.debug(f'=> skip {resource_type} of {instance_id}, '
                          'not an instance of this project')
             continue
+        device = grouped.get(device_attribute) if device_attribute else None
         for rows in leaf_series((group.get('measures') or {}).get('measures')):
-            found.append((instance_id, rows))
+            found.append((instance_id, device, rows))
     logger.debug(f'=> {len(found)} {metric} series in {region}')
     return found, None
 
@@ -2547,10 +2740,10 @@ def output_instances(telemetry):
     if not rows or not columns:
         return
     table = Table(box=box.SIMPLE_HEAD,
-                  title='Per instance, averaged over the period',
+                  title=f'Per instance, {INSTANCE_AVERAGED}',
                   title_justify='left',
                   title_style='bold',
-                  caption=instance_caption(columns),
+                  caption=instance_caption(columns, telemetry),
                   caption_justify='left',
                   header_style='bold magenta',
                   pad_edge=False,
@@ -2564,11 +2757,30 @@ def output_instances(telemetry):
         for _title, series, scale, _unit in columns:
             cells.append(Text(instance_figure(telemetry, row, series, scale)))
         table.add_row(*cells)
+        for disk in row['disks']:
+            # Indented under the instance and dimmed, so that reading
+            # down the first column still reads the instances.
+            table.add_row(Text(f"  {disk['label']}", style='dim'),
+                          Text(''),
+                          *[Text(figure) for figure in
+                            disk_figures(telemetry, row, disk, columns)])
     console.print()
     console.print(table)
-    note = idle_note(telemetry)
-    if note:
-        console.print(Text(f'  {note}', style=TONE_STYLES['warn']))
+    output_idle_note(telemetry)
+
+def output_idle_note(telemetry):
+    """
+    Print what the idle instances are, under the table they belong to:
+    the line that says it, and then the names one to a line where
+    there are more of them than the line itself carries.
+    """
+    note, names = idle_note(telemetry)
+    if not note:
+        return
+    console.print(Text(f'  {note}', style=TONE_STYLES['warn']))
+    for name in names:
+        console.print(Text(f'    {BULLET} {name}',
+                           style=TONE_STYLES['warn']))
 
 def instance_columns(telemetry):
     """
@@ -2587,33 +2799,93 @@ def instance_columns(telemetry):
                         f" ({scale['unit']})" if scale['unit'] else ''))
     return columns
 
-def instance_caption(columns):
+def instance_caption(columns, telemetry, averaged=False):
     """
     Say which way round a column of two series is read, for the
-    columns that hold two.
-    """
-    paired = [f"{title.lower()} as "
-              f"{' / '.join(label for label, _k, _s in series)}"
-              for title, series, _scale, _unit in columns if len(series) > 1]
-    return ', '.join(paired)
+    columns that hold two; that every figure is an average, where the
+    rendering has not already said it above the table; and how to read
+    the lines under an instance, where there are any.
 
-def instance_figure(telemetry, row, series, scale):
+    The clauses are one lowercase list rather than sentences, so that
+    each reads as another thing said about the columns: 'disk as read
+    / write, network as in / out, each averaged over the period'.
+    """
+    clauses = [f"{title.lower()} as "
+               f"{' / '.join(label for label, _k, _s in series)}"
+               for title, series, _scale, _unit in columns if len(series) > 1]
+    if averaged:
+        clauses.append(f'each {INSTANCE_AVERAGED}' if clauses
+                       else INSTANCE_AVERAGED)
+    if any(row['disks'] for row in telemetry.get('per_instance') or []):
+        clauses.append('an instance line reads the disk it boots from, '
+                       'and the lines under it the disks attached to it')
+    return ', '.join(clauses)
+
+def split_column(series):
+    """
+    Whether a column is reported per device, and so has a figure to
+    put on the line of one disk.
+    """
+    return any(key in SPLIT_SERIES for _label, key, _style in series)
+
+def disk_figures(telemetry, row, disk, columns):
+    """
+    What one disk puts in each column of the per instance table: its
+    own figures where the column is split by device, and nothing where
+    the column is the whole of the instance and belongs to the line
+    above.
+    """
+    return [instance_figure(telemetry, row, series, scale,
+                            device=disk['device'])
+            if split_column(series) else ''
+            for _title, series, scale, _unit in columns]
+
+def instance_figure(telemetry, row, series, scale, device=None):
     """
     One instance's average for one chart, in the chart's own unit. A
     chart of two series gives both, in the order it draws them.
+
+    A series that is split by device is read for one device: the disk
+    named, or the disk the instance boots from where none is named.
+    The rest are read for the instance as a whole, which is the sum
+    over whatever devices it has.
     """
     figures = []
     for _label, key, _style in series:
-        found = ((telemetry.get(key) or {}).get('instances')
-                 or {}).get(row['id'])
+        found = series_figure(telemetry, key, row, device)
         figures.append(NO_FIGURE if not found
                        else format_value(found['average'] / scale['divisor']))
     return ' / '.join(figures)
 
+def series_figure(telemetry, key, row, device):
+    """
+    The figures one line of the per instance table reads for one
+    series: a device's own where the series is split and the device is
+    known, and the instance's otherwise.
+
+    An instance whose root disk nova did not name has no figures of
+    its own in a split column: every disk it has is reported under it
+    instead, and a figure on its line would be one of them without
+    saying which.
+    """
+    collected = telemetry.get(key) or {}
+    if key not in SPLIT_SERIES:
+        return (collected.get('instances') or {}).get(row['id'])
+    wanted = device or row['root_device']
+    if not wanted:
+        return None
+    return ((collected.get('devices') or {}).get(row['id']) or {}).get(wanted)
+
 def idle_note(telemetry):
     """
-    The instances that did next to nothing with the vcpus they hold,
-    named, or nothing at all when none of them was idle.
+    What to say about the instances that did next to nothing with the
+    vcpus they hold, as (line, names), or ('', []) where none of them
+    was idle.
+
+    Up to TELEMETRY_IDLE_INLINE of them are named in the line itself,
+    which is how most projects read. Past that the line counts them
+    and hands the names back for the rendering to set one to a line,
+    where a sentence naming them all would run on.
 
     Only an instance that reported cpu measures can be called idle:
     one that reported none was not measured to be doing nothing, and
@@ -2626,10 +2898,13 @@ def idle_note(telemetry):
             and found[row['id']]['average'] / row['vcpus']
             < TELEMETRY_IDLE_RATIO]
     if not idle:
-        return ''
-    return (f'{join_names(idle)} averaged under '
-            f'{TELEMETRY_IDLE_RATIO * 100:.0f}% of the vcpus '
-            f"{'it holds' if len(idle) == 1 else 'they hold'}")
+        return '', []
+    under = (f'averaged under {TELEMETRY_IDLE_RATIO * 100:.0f}% of the '
+             'vcpus')
+    if len(idle) > TELEMETRY_IDLE_INLINE:
+        return f'{len(idle)} instances {under} they hold:', idle
+    held = 'it holds' if len(idle) == 1 else 'they hold'
+    return f'{join_names(idle)} {under} {held}', []
 
 def instance_label(row, rows):
     """
@@ -3580,25 +3855,49 @@ def pdf_instances(telemetry):
     beside the charts of the project's totals.
 
     The columns are the charts, in their own units, so that a figure
-    here can be held against the chart above it.
+    here can be held against the chart above it. The caption carries
+    the averaging the terminal puts in its table title, which a pdf
+    heading cannot: it is a line in the table of contents as well.
     """
     rows = telemetry.get('per_instance') or []
     columns = instance_columns(telemetry)
     if not rows or not columns:
         return None
+    note, note_names = idle_note(telemetry)
     return {
         'columns': [{'label': 'Instance', 'class': ''},
                     {'label': 'Region', 'class': 'nowrap'}]
                    + [{'label': f'{title}{unit}', 'class': 'right nowrap'}
                       for title, _series, _scale, unit in columns],
-        'rows': [[{'value': row['name'], 'class': ''},
-                  {'value': row['region'], 'class': 'nowrap'}]
-                 + [{'value': instance_figure(telemetry, row, series, scale),
-                     'class': 'right nowrap'}
-                    for _title, series, scale, _unit in columns]
-                 for row in rows],
-        'caption': instance_caption(columns),
-        'note': idle_note(telemetry)}
+        'rows': pdf_instance_rows(telemetry, rows, columns),
+        'caption': instance_caption(columns, telemetry, averaged=True),
+        'note': note,
+        'note_names': note_names}
+
+def pdf_instance_rows(telemetry, rows, columns):
+    """
+    The body of the per instance table: a row per instance, and under
+    it a row for each disk it has besides the one it boots from.
+
+    A disk row carries the device and its volume in the first cell,
+    which the stylesheet indents and sets back by its class, and its
+    figures only in the columns that are split by device.
+    """
+    body = []
+    for row in rows:
+        body.append([{'value': row['name'], 'class': ''},
+                     {'value': row['region'], 'class': 'nowrap'}]
+                    + [{'value': instance_figure(telemetry, row, series,
+                                                 scale),
+                        'class': 'right nowrap'}
+                       for _title, series, scale, _unit in columns])
+        for disk in row['disks']:
+            body.append([{'value': disk['label'], 'class': 'sub'},
+                         {'value': '', 'class': ''}]
+                        + [{'value': figure, 'class': 'right nowrap'}
+                           for figure in disk_figures(telemetry, row, disk,
+                                                      columns)])
+    return body
 
 def pdf_charts(telemetry):
     """
