@@ -156,6 +156,11 @@
      is worth acting on. */
   p.caption { margin: 0 0 2mm 0; font-size: 7.5pt; color: #777; }
   p.flag { margin: 1.5mm 0 0 0; font-size: 8pt; }
+  /* A line under the row it belongs to: one disk of an instance,
+     set in from the instance's name and a shade back from it, so that
+     reading down the first column still reads the instances. */
+  table.rows td.sub { padding-left: 4mm; color: #555; }
+
   /* The names a flag counts rather than lists in its own line. Set
      under it and indented to the width of its bullet, and left free to
      break across a page: a project with thirty idle instances must not
