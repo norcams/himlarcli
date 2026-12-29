@@ -36,7 +36,8 @@ would have left it out, and the run says so.
 
 Every option that takes more than one value - '--telemetry', '--days'
 and '--project' - takes them in the same three forms: as separate
-arguments, comma separated, or by repeating the option.
+arguments, comma separated, or by repeating the option. '--days' takes
+a range of counts as well, written 90-100 or 90..100.
 
 The human readable output is rendered with rich, and lives in the
 output functions below rather than in himlarcli, so that the library
@@ -279,6 +280,19 @@ MONTH_NAMES = ('january', 'february', 'march', 'april', 'may', 'june',
                'july', 'august', 'september', 'october', 'november',
                'december')
 MONTH_SHORTEST = 3
+
+# What one --days value may be: a count on its own, or a range of
+# counts written low-high or low..high. Either end may be negative,
+# which is a date already past - argparse reads a value that starts
+# with a minus as an option of its own unless it is joined to the
+# option with =, as the help for --days says.
+DAYS_VALUE = re.compile(r'^(-?\d+)(?:\s*(?:\.\.|-)\s*(-?\d+))?$')
+
+# The widest range --days expands, in days. Ten years either side of
+# an end date is already further than a reminder reaches, and a range
+# wider than that is a typo rather than a window - one that would
+# otherwise build a set of millions to look a single count up in.
+DAYS_WIDEST = 3660
 
 # Joins the two ends of a period, as a range takes: an en dash, and
 # not the hyphen of a compound word. The dot separates two clauses of
@@ -1079,10 +1093,11 @@ def notify_days():
     """
     The days named by --days, as whole numbers.
 
-    A value that is not a number is refused before a single project is
-    fetched: a cron job that quietly notified nobody would be worse
-    than one that failed. A number given twice is one number, where
-    the original notified such a project twice over.
+    A value that is neither a number nor a range of them is refused
+    before a single project is fetched: a cron job that quietly
+    notified nobody would be worse than one that failed. A number
+    named twice, on its own or by a range it falls inside, is one
+    number, where the original notified such a project twice over.
 
     No --days at all is no day in particular, which only --list is
     allowed to mean; check_notify_options() refuses the rest.
@@ -1091,11 +1106,31 @@ def notify_days():
         return set()
     days = set()
     for value in split_values(options.days, '--days'):
-        try:
-            days.add(int(value))
-        except ValueError:
-            himutils.fatal(f"'--days {value}' is not a number of days")
+        days |= day_counts(value)
     return days
+
+def day_counts(value):
+    """
+    The counts one --days value names: a count on its own, or every
+    count from one end of a range to the other, both ends included.
+
+    A range is read as the span between its ends rather than as a
+    direction, so that '-1--30' is the same window as '-30--1': there
+    is only one thing either can mean, and the order the ends of a
+    stretch of days come to mind in is not always low first.
+    """
+    found = DAYS_VALUE.match(value)
+    if not found:
+        himutils.fatal(f"'--days {value}' is not a number of days, nor a "
+                       'range of them written as 90-100 or 90..100')
+    first = int(found.group(1))
+    last = int(found.group(2) if found.group(2) is not None else first)
+    first, last = min(first, last), max(first, last)
+    if last - first >= DAYS_WIDEST:
+        himutils.fatal(f"'--days {value}' spans {last - first + 1} days, "
+                       f'which is wider than the {DAYS_WIDEST} this option '
+                       'reports on')
+    return set(range(first, last + 1))
 
 def check_notify_options():
     """
