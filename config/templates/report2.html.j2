@@ -334,6 +334,9 @@
   </tr></table>
 </section>
 {% endfor %}
+{% for note in quota_notes %}
+<p class="caption">{{ note }}</p>
+{% endfor %}
 {% endif %}
 </section>
 {% endif %}
