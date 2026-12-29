@@ -256,6 +256,13 @@ DORMANT_NOTES = (('instances', 'not running', 'vCPU and memory quota'),
 # vcpu is a machine running an idle operating system and nothing else.
 TELEMETRY_IDLE_RATIO = 0.02
 
+# How many idle instances the note names in the line itself. Past this
+# many the line counts them and the names are listed one to a line
+# instead: a project running thirty instances that are all but idle
+# would otherwise turn the note into a paragraph that has to be read
+# to the end to find out which instances it means.
+TELEMETRY_IDLE_INLINE = 3
+
 # What the per instance figures are, in the words both renderings use.
 # A figure there is one number for the whole period, and a reader who
 # takes it for a reading at the end of the period, or for a total,
@@ -307,6 +314,9 @@ DAYS_WIDEST = 3660
 # a headline, where a dash would be read as part of a date range.
 PERIOD_DASH = '\u2013'
 CLAUSE_DOT = '\u00b7'
+
+# Marks one name in a list set under the line that counts them.
+BULLET = '\u2022'
 
 # What the telemetry collects, as series key -> (resource type, metric,
 # aggregation, unit, conversion). The conversion turns one raw gnocchi
@@ -2574,9 +2584,21 @@ def output_instances(telemetry):
         table.add_row(*cells)
     console.print()
     console.print(table)
-    note = idle_note(telemetry)
-    if note:
-        console.print(Text(f'  {note}', style=TONE_STYLES['warn']))
+    output_idle_note(telemetry)
+
+def output_idle_note(telemetry):
+    """
+    Print what the idle instances are, under the table they belong to:
+    the line that says it, and then the names one to a line where
+    there are more of them than the line itself carries.
+    """
+    note, names = idle_note(telemetry)
+    if not note:
+        return
+    console.print(Text(f'  {note}', style=TONE_STYLES['warn']))
+    for name in names:
+        console.print(Text(f'    {BULLET} {name}',
+                           style=TONE_STYLES['warn']))
 
 def instance_columns(telemetry):
     """
@@ -2629,8 +2651,14 @@ def instance_figure(telemetry, row, series, scale):
 
 def idle_note(telemetry):
     """
-    The instances that did next to nothing with the vcpus they hold,
-    named, or nothing at all when none of them was idle.
+    What to say about the instances that did next to nothing with the
+    vcpus they hold, as (line, names), or ('', []) where none of them
+    was idle.
+
+    Up to TELEMETRY_IDLE_INLINE of them are named in the line itself,
+    which is how most projects read. Past that the line counts them
+    and hands the names back for the rendering to set one to a line,
+    where a sentence naming them all would run on.
 
     Only an instance that reported cpu measures can be called idle:
     one that reported none was not measured to be doing nothing, and
@@ -2643,10 +2671,13 @@ def idle_note(telemetry):
             and found[row['id']]['average'] / row['vcpus']
             < TELEMETRY_IDLE_RATIO]
     if not idle:
-        return ''
-    return (f'{join_names(idle)} averaged under '
-            f'{TELEMETRY_IDLE_RATIO * 100:.0f}% of the vcpus '
-            f"{'it holds' if len(idle) == 1 else 'they hold'}")
+        return '', []
+    under = (f'averaged under {TELEMETRY_IDLE_RATIO * 100:.0f}% of the '
+             'vcpus')
+    if len(idle) > TELEMETRY_IDLE_INLINE:
+        return f'{len(idle)} instances {under} they hold:', idle
+    held = 'it holds' if len(idle) == 1 else 'they hold'
+    return f'{join_names(idle)} {under} {held}', []
 
 def instance_label(row, rows):
     """
@@ -3605,6 +3636,7 @@ def pdf_instances(telemetry):
     columns = instance_columns(telemetry)
     if not rows or not columns:
         return None
+    note, note_names = idle_note(telemetry)
     return {
         'columns': [{'label': 'Instance', 'class': ''},
                     {'label': 'Region', 'class': 'nowrap'}]
@@ -3617,7 +3649,8 @@ def pdf_instances(telemetry):
                     for _title, series, scale, _unit in columns]
                  for row in rows],
         'caption': instance_caption(columns, averaged=True),
-        'note': idle_note(telemetry)}
+        'note': note,
+        'note_names': note_names}
 
 def pdf_charts(telemetry):
     """

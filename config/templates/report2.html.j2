@@ -156,6 +156,12 @@
      is worth acting on. */
   p.caption { margin: 0 0 2mm 0; font-size: 7.5pt; color: #777; }
   p.flag { margin: 1.5mm 0 0 0; font-size: 8pt; }
+  /* The names a flag counts rather than lists in its own line. Set
+     under it and indented to the width of its bullet, and left free to
+     break across a page: a project with thirty idle instances must not
+     push the whole table onto a page of its own. */
+  ul.flag { margin: 1mm 0 0 0; padding-left: 5mm; font-size: 8pt; }
+  ul.flag li { margin: 0; break-inside: avoid; }
 
   /* Quota pies. A fixed table rather than floats or flex, so that the
      cells are the same width whether a project has four quotas or six,
@@ -439,6 +445,13 @@
   </table>
   {% if instances.note %}
   <p class="flag warn">{{ instances.note }}</p>
+  {% endif %}
+  {% if instances.note_names %}
+  <ul class="flag warn">
+    {% for name in instances.note_names %}
+    <li>{{ name }}</li>
+    {% endfor %}
+  </ul>
   {% endif %}
 </section>
 {% endif %}
