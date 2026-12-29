@@ -175,6 +175,15 @@ RESOURCE_TOTALS_HEADERS = ('USERS', 'ZONES', 'INSTANCES', 'VCPUS',
                            'MEMORY (GiB)', 'EPHEMERAL (GiB)', 'VOLUMES',
                            'SNAPSHOTS', 'VOLUME (GiB)', 'IMAGES')
 
+# What a quota on a volume type means, said under the quotas of a pdf
+# where the project has one. Cinder counts a gigabyte on an ssd volume
+# against the type's quota and against the overall storage quota both,
+# so the two are not an allowance each, and a reader who adds them up
+# has twice the storage the project may hold.
+QUOTA_TYPE_NOTE = ('SSD storage is part of the storage quota, not an '
+                   'allowance beside it: a gigabyte of SSD counts '
+                   'against both.')
+
 # Quotas that belong to a volume type, as quota key -> type name.
 # Cinder reports one of these for every project whether or not it may
 # use the type, so the quota says nothing on its own and is reported
@@ -3524,6 +3533,7 @@ def pdf_view(report):
     instances = pdf_instances(telemetry)
     usage = usage_grid(telemetry.get('usage') or {})
     quotas = pdf_quotas(report.get('quotas') or {})
+    notes = quota_notes(report.get('quotas') or {})
     charts = pdf_charts(telemetry)
     tables = pdf_tables(report)
     return {'metadata': report['metadata'],
@@ -3535,6 +3545,7 @@ def pdf_view(report):
             'users': pdf_users(report),
             'resources': resources,
             'quotas': quotas,
+            'quota_notes': notes,
             'tables': tables,
             'telemetry': report.get('telemetry'),
             'warnings': telemetry_warnings(telemetry),
@@ -3739,6 +3750,20 @@ def resource_tally(rows, key):
     for row in rows:
         tally[row['region']] = tally.get(row['region'], 0) + 1
     return tally
+
+def quota_notes(quotas):
+    """
+    What to say under the quotas, as a note for each thing there is to
+    say about them.
+
+    Only where the project has a quota on a volume type: that is the
+    one read as an allowance of its own when it is not, and a project
+    without it has nothing to be told.
+    """
+    if any(key in fields for fields in quotas.values()
+           for key in QUOTA_VOLUME_TYPE):
+        return [QUOTA_TYPE_NOTE]
+    return []
 
 def pdf_quotas(quotas):
     """
