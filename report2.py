@@ -410,6 +410,17 @@ SPLIT_SERIES = ('disk_read', 'disk_write')
 # keeps the bare device: '/dev/sdb' is 'sdb'.
 DEVICE_PREFIX = '/dev/'
 
+# What a disk is called where it reported measures and nothing is
+# attached at it now. A device name is a position and not an identity:
+# gnocchi keeps the disk of a volume that has since been detached, and
+# on a kubernetes worker, where a volume follows the pod that claims
+# it, there are a good many of those. The line is worth printing - the
+# instance did that reading and writing - but the volume that was
+# there cannot be named: a gnocchi disk carries the instance and the
+# device and no volume, and cinder keeps no history of where a volume
+# used to be.
+DISK_UNATTACHED = 'no longer attached'
+
 # How much of an id is enough to find a volume by in a listing that
 # carries the whole of it.
 ID_SHORT = 8
@@ -2053,10 +2064,10 @@ def collect_disks(telemetry, volumes):
     The devices are the ones that reported measures, not the ones the
     project holds: a volume attached after the period, or one that
     never reported, has nothing to put on a line. Each is named after
-    the volume cinder says is attached there, where one is - a disk
-    that is not a volume keeps its device name alone.
+    the volume cinder says is attached there now, and a disk with
+    nothing attached at it says so instead.
     """
-    attached = collect_attachments(volumes)
+    attached, deviceless = collect_attachments(volumes)
     for row in telemetry['per_instance']:
         devices = sorted({device for key in SPLIT_SERIES
                           for device in (((telemetry.get(key) or {})
@@ -2066,33 +2077,61 @@ def collect_disks(telemetry, volumes):
         # about it, and belongs on the instance's own line.
         if not row['root_device'] and len(devices) == 1:
             row['root_device'] = devices[0]
+        # Where the instance has an attachment cinder records no
+        # device for, an unnamed disk may be that volume rather than a
+        # detached one, and there is no telling which: the device is
+        # left to stand on its own. The same where nova named no root
+        # disk, since one of the devices listed is that disk, which
+        # never had a volume to name.
+        certain = (bool(row['root_device'])
+                   and (row['region'], row['id']) not in deviceless)
         row['disks'] = [
             {'device': device,
-             'label': disk_label(device, attached.get((row['region'],
-                                                       row['id'], device)))}
+             'label': disk_label(device,
+                                 attached.get((row['region'], row['id'],
+                                               device)),
+                                 certain)}
             for device in devices if device != row['root_device']]
+        for disk in row['disks']:
+            if disk['label'] == disk['device']:
+                logger.debug('=> no volume attached at %s of %s, and no '
+                             'saying whether it was detached',
+                             disk['device'], row['name'])
 
 def collect_attachments(volumes):
     """
-    Where the volumes of the project are attached, as {(region,
-    instance id, device): volume}, out of the listing collect_project()
-    made.
+    Where the volumes of the project are attached, out of the listing
+    collect_project() made, as ({(region, instance id, device):
+    volume}, {(region, instance id) with an attachment that names no
+    device}).
 
     A volume attached to nothing, or attached to something in another
     project, has no line of its own to name and is left out.
+
+    The second of the two is what keeps the report from calling a disk
+    detached when it is not. Cinder records the device of an
+    attachment made the old way, through the server; an attachment
+    made through the attachment api, as a csi driver makes them, can
+    carry none. Such a volume is attached to the instance and cannot
+    be placed at one of its devices, so every unnamed disk of that
+    instance is left unexplained rather than explained wrongly.
     """
     attached = {}
+    deviceless = set()
     for region, volume in volumes:
         for attachment in (getattr(volume, 'attachments', None) or []):
             device = (attachment.get('device') or '')
             server = attachment.get('server_id')
-            if not device or not server:
+            if not server:
+                continue
+            if not device:
+                deviceless.add((region, server))
                 continue
             attached[(region, server,
                       device.removeprefix(DEVICE_PREFIX))] = volume
-    return attached
+    return attached, deviceless
 
-def disk_label(device, volume):
+def disk_label(device, volume, certain=False):
     """
     How one disk is named where it stands under its instance: the
     device, and the volume attached there where there is one.
@@ -2102,9 +2141,16 @@ def disk_label(device, volume):
     listing of volumes that carries the whole id. The size comes along
     either way: it is what tells two volumes of a project apart at a
     glance.
+
+    A disk with nothing attached at it is said to be detached, but only
+    where that is the one thing it can be - 'certain' - and otherwise
+    left as the bare device: the report says what it knows and no
+    more.
     """
     if volume is None:
-        return device
+        if not certain:
+            return device
+        return f'{device} {CLAUSE_DOT} {DISK_UNATTACHED}'
     name = (getattr(volume, 'name', '') or '').strip()
     return f' {CLAUSE_DOT} '.join([device, name or short_id(volume.id),
                                    f'{volume.size} GiB'])
@@ -2827,7 +2873,8 @@ def instance_caption(columns, telemetry, averaged=False):
                        else INSTANCE_AVERAGED)
     if any(row['disks'] for row in telemetry.get('per_instance') or []):
         clauses.append('an instance line reads the disk it boots from, '
-                       'and the lines under it the disks attached to it')
+                       'and the lines under it its other disks, each '
+                       'named by the volume attached there now')
     return ', '.join(clauses)
 
 def split_column(series):
