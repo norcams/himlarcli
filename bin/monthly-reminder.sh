@@ -8,6 +8,9 @@
 # AUTHOR: trondham@uio.no
 #
 
+# Disable for now
+exit 0
+
 # Set proper path
 PATH=/usr/bin
 export PATH
