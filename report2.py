@@ -2034,7 +2034,7 @@ def collect_telemetry(project, period, groups, volumes=()):
     fetched, unreachable = fetch_all_series(project, instances, period, keys)
     telemetry['unreachable'] = unreachable
     for key in keys:
-        telemetry[key] = collect_series(period, key, fetched[key])
+        telemetry[key] = collect_series(key, fetched[key])
     if 'disk' in groups:
         collect_disks(telemetry, volumes)
     return telemetry
@@ -2252,8 +2252,8 @@ def usage_note(usage):
 def fetch_all_series(project, instances, period, keys):
     """
     Fetch every series the report needs, as ({series key: [(instance
-    id, device, rows)]}, {region: what went wrong}) with one entry per
-    resource that answered and one per region that could not be
+    id, device, buckets)]}, {region: what went wrong}) with one entry
+    per resource that answered and one per region that could not be
     asked.
 
     One request per metric and region, all of them asked for at once.
@@ -2262,17 +2262,25 @@ def fetch_all_series(project, instances, period, keys):
     slowest request rather than the sum of them. That matters more here
     than anywhere else in the report: the aggregation is done by the
     server, which makes each of these requests a slow one.
+
+    Each answer is bucketed where it is read and the points it was
+    read from are let go there, so that what this returns is a
+    hundred and twenty numbers per series rather than every measure
+    gnocchi keeps of it. What a project holds decides the size of one
+    answer; without this it would decide the size of the whole round,
+    which is how a project of several hundred disks came to be killed
+    for the memory it asked for.
     """
     by_region = sorted(instances_by_region(instances).items())
     prewarm([region for region, _ids in by_region], gnocchi_client)
     jobs, labels = [], []
     for key in keys:
-        resource_type, metric, aggregation, _unit, _convert = SERIES[key]
+        resource_type, metric, aggregation, _unit, convert = SERIES[key]
         for region, instance_ids in by_region:
             labels.append((key, region))
             jobs.append(partial(fetch_series, region, resource_type, metric,
                                 aggregation, period, project.id,
-                                instance_ids))
+                                instance_ids, convert))
     fetched = {key: [] for key in keys}
     unreachable = {}
     for (key, region), (found, failure) in zip(labels, in_parallel(jobs)):
@@ -2283,11 +2291,10 @@ def fetch_all_series(project, instances, period, keys):
             unreachable.setdefault(region, failure)
     return fetched, unreachable
 
-def bucket_fetched(period, convert, fetched):
+def gather_fetched(fetched):
     """
-    Put every series that answered onto one grid of buckets, and
-    gather them three ways: in the order they answered, by instance,
-    and by device.
+    Gather the series that answered three ways: in the order they
+    answered, by instance, and by device.
 
     An instance can have several of a resource - a disk, an interface
     - and what the instance used is all of them together, which is why
@@ -2295,13 +2302,12 @@ def bucket_fetched(period, convert, fetched):
     its device both.
     """
     series, by_instance, by_device = [], {}, {}
-    for instance_id, device, rows in fetched:
-        interval, points = pick_granularity(rows)
-        if not points:
+    for instance_id, device, bucketed in fetched:
+        # A resource gnocchi answered about and had no measure for.
+        # It is here to be counted - it answered - and has no series
+        # to gather.
+        if bucketed is None:
             continue
-        bucketed = bucket_series(
-            [(timestamp, convert(value, interval))
-             for timestamp, value in points], period)
         series.append(bucketed)
         by_instance.setdefault(instance_id, []).append(bucketed)
         if device:
@@ -2309,24 +2315,24 @@ def bucket_fetched(period, convert, fetched):
              .setdefault(device, []).append(bucketed))
     return series, by_instance, by_device
 
-def collect_series(period, key, fetched):
+def collect_series(key, fetched):
     """
     Collect one series: the project's total of one metric over the
     period, summed over whichever of its resources reported it.
 
     The series of each resource are summed here rather than by gnocchi,
-    onto one grid of TELEMETRY_BUCKETS buckets, so that the sum is of
-    comparable numbers rather than of whatever timestamps each resource
-    reported at, and so that the report can say how many instances had
-    measures.
+    over the grid of TELEMETRY_BUCKETS buckets each was put onto as it
+    was read, so that the sum is of comparable numbers rather than of
+    whatever timestamps each resource reported at, and so that the
+    report can say how many instances had measures.
 
     Summed twice over, where a resource is a device: once per instance
     for the instance's own figures, and once per device for the lines
     the table sets under it. The two are taken from the same buckets,
     so a disk cannot come to disagree with the instance it is in.
     """
-    _resource_type, metric, aggregation, unit, convert = SERIES[key]
-    series, by_instance, by_device = bucket_fetched(period, convert, fetched)
+    _resource_type, metric, aggregation, unit, _convert = SERIES[key]
+    series, by_instance, by_device = gather_fetched(fetched)
     # 'collected' counts the resources gnocchi answered for, which for
     # a disk or an interface is more than one per instance;
     # 'reporting' counts instances either way, so the charts read
@@ -2371,13 +2377,13 @@ def instances_by_region(instances):
     return wanted
 
 def fetch_series(region, resource_type, metric, aggregation, period,
-                 project_id, instance_ids):
+                 project_id, instance_ids, convert):
     """
     Fetch one metric for every resource of one type that belongs to the
-    project, as ([(instance id, device, rows)], what went wrong) with
-    one entry per resource and nothing the second way round when the
-    region answered - with measures or with none of them. The device
-    is None for a resource that is an instance.
+    project, as ([(instance id, device, buckets)], what went wrong)
+    with one entry per resource and nothing the second way round when
+    the region answered - with measures or with none of them. The
+    device is None for a resource that is an instance.
 
     This is one request per metric and region. Gnocchi finds the
     project's resources itself - project_id is a built-in attribute of
@@ -2396,6 +2402,14 @@ def fetch_series(region, resource_type, metric, aggregation, period,
 
     The answer is filtered to the project's own instances, so a
     resource left behind by a deleted one is not counted.
+
+    Each series is bucketed here, as the answer is read, and the
+    answer is taken apart while it is read so that the measures of a
+    series are freed once its buckets exist. Gnocchi answers about
+    every resource of the project at every granularity its policy
+    keeps - measured at 286 bytes a point, which for a project of 450
+    disks over 30 days is 620 MiB of one answer - and of all that the
+    report keeps a hundred and twenty numbers per series.
     """
     start, end = period
     client = gnocchi_client(region).get_client()
@@ -2421,7 +2435,14 @@ def fetch_series(region, resource_type, metric, aggregation, period,
                        metric, aggregation, resource_type, region, exc)
         return [], str(exc)
     found = []
-    for group in groups:
+    # Read from the front and dropped as it goes, which is what frees
+    # a group's measures before the next group is read. Reversed
+    # first so that the order the series are summed in is the order
+    # gnocchi answered in: a sum of floats depends on its order, and
+    # the charts are drawn from that sum.
+    groups.reverse()
+    while groups:
+        group = groups.pop()
         grouped = group.get('group') or {}
         instance_id = grouped.get(attribute)
         if instance_id not in instance_ids:
@@ -2430,7 +2451,13 @@ def fetch_series(region, resource_type, metric, aggregation, period,
             continue
         device = grouped.get(device_attribute) if device_attribute else None
         for rows in leaf_series((group.get('measures') or {}).get('measures')):
-            found.append((instance_id, device, rows))
+            interval, points = pick_granularity(rows)
+            if not points:
+                found.append((instance_id, device, None))
+                continue
+            found.append((instance_id, device, bucket_series(
+                [(timestamp, convert(value, interval))
+                 for timestamp, value in points], period)))
     logger.debug(f'=> {len(found)} {metric} series in {region}')
     return found, None
 
