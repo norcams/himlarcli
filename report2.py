@@ -57,6 +57,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache, partial
+from http import HTTPStatus
 from io import StringIO
 from string import Template
 
@@ -228,6 +229,15 @@ TELEMETRY_BUCKETS = 120
 # at all; reading is patient, since the server aggregates every
 # resource of the project before it answers.
 TELEMETRY_TIMEOUT = (5, 120)
+
+# What a failure is answered with where the answer is a page rather
+# than a sentence. A gnocchi that fails says what it was: a metric it
+# does not keep, a token it would not take. A gateway in front of one
+# that did not answer in time says it in markup - apache's 504 is a
+# seven line html document - and all of it ends up in the sentence the
+# report prints about the region.
+FAILURE_MARKUP = re.compile(r'<\s*(?:!doctype|html|head|body|h1|p)\b',
+                            re.IGNORECASE)
 
 # The gnocchi answers that mean 'asked, and there is nothing': a
 # metric or a resource type the region does not keep. 'memory.usage'
@@ -2429,11 +2439,17 @@ def fetch_series(region, resource_type, metric, aggregation, period,
                      f'in {region}: {exc}')
         return [], None
     except gnocchi_exceptions.ClientException as exc:
+        reason = failure_reason(exc)
         # Logged as a warning, not debug: this one reaches logs/ on an
-        # ordinary run, which is where a cron job is read from.
+        # ordinary run, which is where a cron job is read from. The
+        # whole of what came back follows it at debug level: a report
+        # wants the short of it, and someone looking into why wants
+        # all of it.
         logger.warning('=> could not get %s %s for %s in %s: %s',
-                       metric, aggregation, resource_type, region, exc)
-        return [], str(exc)
+                       metric, aggregation, resource_type, region, reason)
+        logger.debug('=> %s %s for %s in %s failed with: %s',
+                     metric, aggregation, resource_type, region, exc)
+        return [], reason
     found = []
     # Read from the front and dropped as it goes, which is what frees
     # a group's measures before the next group is read. Reversed
@@ -2460,6 +2476,30 @@ def fetch_series(region, resource_type, metric, aggregation, period,
                  for timestamp, value in points], period)))
     logger.debug(f'=> {len(found)} {metric} series in {region}')
     return found, None
+
+def failure_reason(exc):
+    """
+    What one region's failure says in a report, out of the exception
+    the client raised.
+
+    Gnocchi answers for itself in words, and those go in as they are.
+    A gateway answering in its place answers for nobody: there is
+    nothing in its page a reader of a report wants, and the status
+    line says the whole of what is known - HTTP 504 Gateway Timeout.
+
+    A failure with no status at all is one that never reached a
+    server: a connection refused, a read that timed out on this side.
+    What the client says about those is already a sentence.
+    """
+    code = getattr(exc, 'code', None)
+    message = ' '.join(str(getattr(exc, 'message', '') or '').split())
+    if not code or (message and not FAILURE_MARKUP.search(message)):
+        return str(exc)
+    try:
+        phrase = HTTPStatus(int(code)).phrase
+    except ValueError:
+        phrase = ''
+    return ' '.join(part for part in (f'HTTP {code}', phrase) if part)
 
 def leaf_series(measures):
     """
