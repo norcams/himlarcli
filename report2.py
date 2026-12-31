@@ -230,6 +230,26 @@ TELEMETRY_BUCKETS = 120
 # resource of the project before it answers.
 TELEMETRY_TIMEOUT = (5, 120)
 
+# How many instances one telemetry request covers. Gnocchi
+# aggregates every resource the search finds before it answers
+# anything, so what a project holds decides how long a request takes
+# and how large its answer is - and a project of several hundred
+# disks holds more than a gateway in front of gnocchi will wait for:
+# what such a project reported was a 504 whose body was apache's own
+# error page. Asked for a slice of its instances at a time, each
+# request is a fraction of the work and its answer a fraction of the
+# memory, and a project that fits in one slice is asked the way it
+# always was.
+TELEMETRY_CHUNK = 12
+
+# How many requests one metric and region may be split into, however
+# many instances a project runs. What made this collection fast was
+# asking 9 times instead of 290, and a project of 200 instances asked
+# about twelve at a time would be back to asking 17 times per metric.
+# Past this many slices the slices grow instead, so that the requests
+# stay few and each stays a fraction of the whole.
+TELEMETRY_CHUNKS = 8
+
 # What a failure is answered with where the answer is a page rather
 # than a sentence. A gnocchi that fails says what it was: a metric it
 # does not keep, a token it would not take. A gateway in front of one
@@ -2280,17 +2300,26 @@ def fetch_all_series(project, instances, period, keys):
     answer; without this it would decide the size of the whole round,
     which is how a project of several hundred disks came to be killed
     for the memory it asked for.
+
+    A project with more instances than one request covers is asked
+    about a slice of them at a time, so that what it holds does not
+    decide the size of one answer either.
     """
     by_region = sorted(instances_by_region(instances).items())
     prewarm([region for region, _ids in by_region], gnocchi_client)
     jobs, labels = [], []
     for key in keys:
         resource_type, metric, aggregation, _unit, convert = SERIES[key]
+        attribute = GROUPBY[resource_type]
         for region, instance_ids in by_region:
-            labels.append((key, region))
-            jobs.append(partial(fetch_series, region, resource_type, metric,
-                                aggregation, period, project.id,
-                                instance_ids, convert))
+            chunks = instance_chunks(instance_ids)
+            for chunk in chunks:
+                labels.append((key, region))
+                jobs.append(partial(fetch_series, region, resource_type,
+                                    metric, aggregation, period,
+                                    telemetry_search(project.id, attribute,
+                                                     chunk, len(chunks) > 1),
+                                    chunk, convert))
     fetched = {key: [] for key in keys}
     unreachable = {}
     for (key, region), (found, failure) in zip(labels, in_parallel(jobs)):
@@ -2300,6 +2329,46 @@ def fetch_all_series(project, instances, period, keys):
         if failure:
             unreachable.setdefault(region, failure)
     return fetched, unreachable
+
+def instance_chunks(instance_ids):
+    """
+    The instances of one region in the slices one request each covers,
+    as [[instance id]], which for a project small enough to ask about
+    at once is one slice holding all of them.
+
+    Sorted, so that the slices are the same from one run to the next
+    and so that the order the series are asked for in - which is the
+    order they are summed in, and a sum of floats depends on its
+    order - does not turn on the order a set of ids happens to
+    iterate in, which python decides anew per process.
+    """
+    ids = sorted(instance_ids)
+    # Rounded up, so that TELEMETRY_CHUNKS slices hold all of them.
+    size = max(TELEMETRY_CHUNK, -(-len(ids) // TELEMETRY_CHUNKS))
+    return [ids[at:at + size] for at in range(0, len(ids), size)]
+
+def telemetry_search(project_id, attribute, instance_ids, split):
+    """
+    What one telemetry request searches for: the resources of the
+    project, narrowed to the instances this request covers where the
+    project was split into more than one request.
+
+    Gnocchi finds the project's resources itself - project_id is a
+    built-in attribute of every gnocchi resource - so nothing has to
+    be looked up to ask the question. Where the project is split, the
+    instances are named by the same attribute the answer is grouped
+    by: a disk and an interface carry the instance they belong to, an
+    instance is itself.
+
+    A project that fits in one request is searched for by project
+    alone, exactly as it was before there was any splitting to do, so
+    that the narrowing is only ever in play where there is a reason
+    for it.
+    """
+    search = {'=': {'project_id': project_id}}
+    if not split:
+        return search
+    return {'and': [search, {'in': {attribute: list(instance_ids)}}]}
 
 def gather_fetched(fetched):
     """
@@ -2387,7 +2456,7 @@ def instances_by_region(instances):
     return wanted
 
 def fetch_series(region, resource_type, metric, aggregation, period,
-                 project_id, instance_ids, convert):
+                 search, instance_ids, convert):
     """
     Fetch one metric for every resource of one type that belongs to the
     project, as ([(instance id, device, buckets)], what went wrong)
@@ -2395,14 +2464,15 @@ def fetch_series(region, resource_type, metric, aggregation, period,
     the region answered - with measures or with none of them. The
     device is None for a resource that is an instance.
 
-    This is one request per metric and region. Gnocchi finds the
-    project's resources itself - project_id is a built-in attribute of
-    every gnocchi resource - and groups the answer by the attribute
-    naming the instance each resource belongs to, and by the one
-    naming the device where the resource is one, so nothing has to be
-    looked up or fetched per instance, disk or interface. Grouping by
-    both costs no more than grouping by the instance alone: it is the
-    same request, and the same resources are read for it.
+    This is one request per metric and region, or per slice of the
+    instances where the project was too large to ask about at once -
+    telemetry_search() has settled which, and what the request asks
+    for. The answer is grouped by the attribute naming the instance
+    each resource belongs to, and by the one naming the device where
+    the resource is one, so nothing has to be looked up or fetched
+    per instance, disk or interface. Grouping by both costs no more
+    than grouping by the instance alone: it is the same request, and
+    the same resources are read for it.
 
     No aggregation across metrics is asked for: the series come back
     one per resource and are summed in collect_series(). That keeps the
@@ -2410,8 +2480,11 @@ def fetch_series(region, resource_type, metric, aggregation, period,
     and means needed_overlap and fill never come into it - gnocchi is
     not being asked to decide what an absent instance contributes.
 
-    The answer is filtered to the project's own instances, so a
-    resource left behind by a deleted one is not counted.
+    The answer is filtered to the instances the request covers, so a
+    resource left behind by a deleted one is not counted - which the
+    search has already seen to where the project was split, and which
+    is left in either way: it is the one thing here that does not cost
+    a request.
 
     Each series is bucketed here, as the answer is read, and the
     answer is taken apart while it is read so that the measures of a
@@ -2428,7 +2501,7 @@ def fetch_series(region, resource_type, metric, aggregation, period,
     try:
         groups = client.aggregates.fetch(
             operations=f'(metric {metric} {aggregation})',
-            search={'=': {'project_id': project_id}},
+            search=search,
             resource_type=resource_type,
             groupby=([attribute] if not device_attribute
                      else [attribute, device_attribute]),
